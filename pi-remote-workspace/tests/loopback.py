@@ -96,8 +96,13 @@ def run(d, mode, port):
         folder.mkdir()
     (local/"AGENTS.md").write_text("RULE_LOCAL")
     (a/"AGENTS.md").write_text("RULE_REMOTE_A")
+    (a/"agents.md").write_text("RULE_SHADOWED")
+    (a/"MEMORY.md").write_text("NOTES_A_ORIGINAL")
+    (a/".pi/memory").mkdir(parents=True)
+    (a/".pi/memory/detail.md").write_text("DETAIL_ON_DEMAND")
     (a/"demo.txt").write_text("on A")
-    (b/"AGENTS.md").write_text("RULE_REMOTE_B")
+    (b/"agents.md").write_text("RULE_REMOTE_B")
+    (b/"MEMORY.md").write_text("NOTES_B_ORIGINAL")
 
     # OpenSSH normally gets a user's home from passwd, even when HOME is set.
     # Route the real client through the fixture config without touching ~/.ssh.
@@ -163,7 +168,8 @@ export default function(pi) {
         time.sleep(.35)
         send("remember PROJECT_A")
         expect("SYNTHETIC_REPLY_6")
-        verify("RULE_REMOTE_A", "remember PROJECT_A", str(a), absent=["RULE_LOCAL", "remember LOCAL"])
+        verify("RULE_REMOTE_A", "NOTES_A_ORIGINAL", "remember PROJECT_A", str(a),
+               absent=["RULE_SHADOWED", "DETAIL_ON_DEMAND", "RULE_LOCAL", "remember LOCAL", "NOTES_B_ORIGINAL"])
         assert (a/"pi-generated.txt").read_text() == "changed\n"
         assert not (local/"pi-generated.txt").exists() and not (b/"pi-generated.txt").exists()
         assert {t["function"]["name"] for t in SEEN[1]["tools"]} == {"read", "edit", "write", "bash"}
@@ -176,15 +182,18 @@ export default function(pi) {
         expect(str(b))
         send("remember PROJECT_B")
         expect("SYNTHETIC_REPLY_7")
-        verify("RULE_REMOTE_B", "remember PROJECT_B",
-               absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_A", "remember PROJECT_A", "pi-generated.txt"])
+        verify("RULE_REMOTE_B", "agents.md", "NOTES_B_ORIGINAL", "remember PROJECT_B",
+               absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_A", "NOTES_A_ORIGINAL",
+                       "remember PROJECT_A", "pi-generated.txt"])
         (a/"AGENTS.md").write_text("NEW_RULE_A")
+        (a/"MEMORY.md").write_text("NOTES_A_UPDATED")
         send("/ws a")
         expect("SSH a · loopA")
         send("return A")
         expect("SYNTHETIC_REPLY_8")
-        verify("NEW_RULE_A", "remember PROJECT_A", "pi-generated.txt", "return A",
-               absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_B", "remember PROJECT_B"])
+        verify("NEW_RULE_A", "NOTES_A_UPDATED", "remember PROJECT_A", "pi-generated.txt", "return A",
+               absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_B", "remember PROJECT_B",
+                       "NOTES_A_ORIGINAL", "NOTES_B_ORIGINAL", "DETAIL_ON_DEMAND"])
         send("/ws local")
         expect("TEST_LOCAL_SESSION")
         send("!pwd")
@@ -192,7 +201,7 @@ export default function(pi) {
         send("back home")
         expect("SYNTHETIC_REPLY_9")
         verify("remember LOCAL", "RULE_LOCAL", "back home",
-               absent=["NEW_RULE_A", "RULE_REMOTE_B", "remember PROJECT_A", "remember PROJECT_B"])
+               absent=["NEW_RULE_A", "RULE_REMOTE_B", "remember PROJECT_A", "remember PROJECT_B", "NOTES_"])
 
         send("/ws b")
         expect("SSH b · loopB")
@@ -203,11 +212,41 @@ export default function(pi) {
         p.expect(pexpect.EOF)
         p.close()
         assert p.exitstatus == 0
+        (b/"MEMORY.md").write_text("NOTES_B_RESUMED")
         p = start("-c")
         expect("SSH b · loopB")
         send("resumed")
         expect("SYNTHETIC_REPLY_11")
-        verify("remember PROJECT_B", "RULE_REMOTE_B", "remember again", absent=["remember LOCAL", "remember PROJECT_A"])
+        verify("remember PROJECT_B", "RULE_REMOTE_B", "NOTES_B_RESUMED", "remember again",
+               absent=["remember LOCAL", "remember PROJECT_A", "NOTES_B_ORIGINAL"])
+
+        # A new session preserves the target and current project files, never old dialogue.
+        history = list((agent/"sessions").rglob("*.jsonl"))
+        assert any("remember PROJECT_B" in path.read_text() for path in history)
+        (b/"agents.md").write_text("FRESH_RULE_B")
+        (b/"MEMORY.md").write_text("FRESH_NOTES_B")
+        send("/ws --new")
+        expect("SSH b · loopB")
+        send("!pwd")
+        expect(str(b))
+        send("fresh chat on B")
+        expect("SYNTHETIC_REPLY_12")
+        verify("FRESH_RULE_B", "FRESH_NOTES_B", "fresh chat on B",
+               absent=["remember PROJECT_B", "remember again", "NOTES_B_RESUMED", "RULE_REMOTE_B", "NOTES_A_UPDATED"])
+        send("/ws a --new")
+        expect("SSH a · loopA")
+        send("fresh chat on A")
+        expect("SYNTHETIC_REPLY_13")
+        verify("NEW_RULE_A", "NOTES_A_UPDATED", "fresh chat on A",
+               absent=["remember PROJECT_A", "pi-generated.txt", "FRESH_NOTES_B", "fresh chat on B", "DETAIL_ON_DEMAND"])
+        send("/ws b")
+        expect("SSH b · loopB")
+        send("resume fresh B")
+        expect("SYNTHETIC_REPLY_14")
+        verify("FRESH_RULE_B", "FRESH_NOTES_B", "fresh chat on B",
+               absent=["fresh chat on A", "remember PROJECT_B", "NOTES_A_UPDATED"])
+        assert any("remember PROJECT_B" in path.read_text() for path in history)
+        assert len(list((agent/"sessions").rglob("*.jsonl"))) == len(history) + 2
 
         # Refuse the temporary SSH server, then verify the failed switch kept B.
         (d/"known").rename(d/"disabled")
@@ -215,6 +254,8 @@ export default function(pi) {
         expect("Host key verification failed")
         assert not (local/"never-local").exists() and not (b/"never-local").exists()
         send("/ws a")
+        expect("Host key verification failed")
+        send("/ws --new")
         expect("Host key verification failed")
         (d/"disabled").rename(d/"known")
         send('!echo AFTER_$(basename "$PWD")')
@@ -232,8 +273,12 @@ export default function(pi) {
         time.sleep(.4)
         assert not any((folder/"forbidden").exists() for folder in (a, b, local))
         target.write_text(json.dumps(config))
+        (b/"MEMORY.md").unlink()
         send("/reload")
         expect("SSH b · loopB")
+        send("check rules after reload")
+        expect("SYNTHETIC_REPLY_15")
+        verify("FRESH_RULE_B", "fresh chat on B", absent=["FRESH_NOTES_B", "NOTES_B_RESUMED"])
         send('!echo RESTORED_$(basename "$PWD")')
         expect("RESTORED_remote B")
         target.unlink()
@@ -245,8 +290,8 @@ export default function(pi) {
         expect(str(local))
         send("/quit")
         p.expect(pexpect.EOF)
-        assert len(SEEN) == 11
-        print("PASS", mode, "native sessions, pi -c, SSH failure and changed config")
+        assert len(SEEN) == 15
+        print("PASS", mode, "resume, --new, refreshed rules and memory, SSH failure and changed config")
     finally:
         p.close(force=True)
 

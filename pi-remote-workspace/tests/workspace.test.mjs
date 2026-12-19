@@ -51,14 +51,44 @@ test("OpenSSH owns connection sharing and checks known hosts in batch mode", () 
   assert.ok(args.includes("-oStrictHostKeyChecking=yes") && args.includes("-oBatchMode=yes"));
   assert.ok(!args.some(arg=>arg.includes("Control") || arg === "-F"));
 });
-test("remote AGENTS.md is optional and size limited", async () => {
-  const f=join(root,"AGENTS.md");
-  assert.equal((await request(a,"probe")).agents,null);
-  writeFileSync(f,"先验证精度");
-  assert.equal((await request(a,"probe")).agents,"先验证精度");
-  writeFileSync(f,"a".repeat(66000));
-  await assert.rejects(request(a,"probe"),/File too large/);
-  rmSync(f);
+test("AGENTS.md takes precedence and agents.md is the fallback", async () => {
+  const w = { ...a, root: mkdtempSync(join(tmp, "rules-")) };
+  const upper = join(w.root, "AGENTS.md"), lower = join(w.root, "agents.md");
+  assert.deepEqual(await request(w, "probe"), { agents: null, memory: null });
+  writeFileSync(lower, "lowercase rules");
+  const fallback = (await request(w, "probe")).agents;
+  assert.equal(fallback.content, "lowercase rules");
+  if (!existsSync(upper)) assert.equal(fallback.name, "agents.md");
+  writeFileSync(upper, "先验证精度");
+  assert.deepEqual((await request(w, "probe")).agents, { name: "AGENTS.md", content: "先验证精度" });
+  writeFileSync(upper, "a".repeat(65537));
+  await assert.rejects(request(w, "probe"), /File too large/);
+  rmSync(upper);
+  symlinkSync(file, upper);
+  await assert.rejects(request(w, "probe"), /Outside workspace/);
+});
+test("memory is limited by UTF-8 bytes, with no truncation, recursive loading or implicit writes", async () => {
+  const w = { ...a, root: mkdtempSync(join(tmp, "notes-")) };
+  const memory = join(w.root, "MEMORY.md");
+  mkdirSync(join(w.root, ".pi/memory"), { recursive: true });
+  writeFileSync(join(w.root, ".pi/memory/extra.md"), "manual only");
+  assert.deepEqual(await request(w, "probe"), { agents: null, memory: null });
+  assert.ok(!existsSync(memory));
+  const atLimit = "字".repeat(5461) + "!";
+  writeFileSync(memory, atLimit);
+  assert.equal((await request(w, "probe")).memory, atLimit);
+  writeFileSync(memory, atLimit + "x");
+  const result = await request(w, "probe");
+  assert.equal(result.memory, null);
+  assert.match(result.warning, /MEMORY.md.*16384/);
+  assert.equal(readFileSync(memory, "utf8"), atLimit + "x");
+  writeFileSync(memory, Buffer.from([255]));
+  assert.match((await request(w, "probe")).warning, /Skipped MEMORY.md/);
+  rmSync(memory);
+  symlinkSync(file, memory);
+  const outside = await request(w, "probe");
+  assert.equal(outside.memory, null);
+  assert.match(outside.warning, /Outside workspace/);
 });
 test("real Pi read/write/edit operations, special names, CRLF, executable bit", async () => {
   const path = "子目录/a $(touch INJECTED) ' b.txt";
@@ -159,6 +189,65 @@ test("selector creates a marked session after a successful probe, local is unmar
   const remote = instance([saved(b)]);
   await remote.ws("local");
   assert.deepEqual(remote.changes, [[]]);
+});
+test("--new keeps the current target or explicitly selects a new one, with no copied chat", async () => {
+  const remote = instance([saved(a), { type: "message", message: { role: "user", content: "previous" } }]);
+  await remote.ws("--new");
+  await remote.ws("A --new");
+  await remote.ws(" B   --new  ");
+  await remote.ws("local --new");
+  assert.deepEqual(remote.changes, [[saved(a)], [saved(a)], [saved(b)], []]);
+  const suggest = remote.commands.ws.getArgumentCompletions;
+  assert.equal(suggest("--n")[0].value, "--new");
+  assert.equal(suggest("A --n")[0].value, "A --new");
+  assert.deepEqual(suggest("A --new"), []);
+  const local = instance();
+  rmSync(file);
+  try {
+    await local.ws("--new");
+    assert.deepEqual(local.changes, [[]]);
+  } finally { writeFileSync(file, JSON.stringify(projects)); }
+});
+test("--new never silently changes targets or falls back to local after a failed preflight", async () => {
+  const s = instance([saved({ ...a, root: "/moved" })]);
+  const before = readFileSync(join(tmp, "requests"), "utf8");
+  await s.ws("--new");
+  assert.match(s.notices[0], /Workspace changed/);
+  for (const arg of ["--new B", "B --bad", "--new --new", "A B --new", "missing --new"])
+    await s.ws(arg);
+  assert.equal(readFileSync(join(tmp, "requests"), "utf8"), before);
+  await s.ws("down --new");
+  assert.match(s.notices.at(-1), /SSH offline/);
+  assert.deepEqual(s.changes, []);
+  await s.ws("A --new");
+  assert.deepEqual(s.changes, [[saved(a)]]);
+});
+test("project notes are distinct from instructions and refreshed only on session start", async () => {
+  const memory = join(root, "MEMORY.md");
+  const prompt = s => {
+    const event = { systemPromptOptions: { sections: {}, contextFiles: [{path:"local"}] } };
+    s.events.before_agent_start(event);
+    return event.systemPromptOptions;
+  };
+  try {
+    writeFileSync(memory, "cached project notes");
+    const s = instance([saved(a)]);
+    await s.start();
+    const before = readFileSync(join(tmp, "requests"), "utf8");
+    writeFileSync(memory, "changed on remote");
+    assert.match(prompt(s).sections.remote_memory, /cached project notes/);
+    assert.doesNotMatch(prompt(s).sections.remote_memory, /changed on remote/);
+    assert.equal(readFileSync(join(tmp, "requests"), "utf8"), before);
+    const next = instance([saved(a)]);
+    await next.start();
+    assert.match(prompt(next).sections.remote_memory, /changed on remote/);
+    writeFileSync(memory, "x".repeat(16385));
+    const large = instance([saved(a)]);
+    await large.start();
+    assert.equal(prompt(large).sections.remote_memory, undefined);
+    assert.match(large.notices[0], /Skipped MEMORY.md/);
+    assert.ok(large.events.user_bash().operations);
+  } finally { rmSync(memory, {force:true}); }
 });
 test("busy, unknown, unchanged, offline and non-persistent sessions do not switch", async () => {
   const s = instance([saved(a)]);

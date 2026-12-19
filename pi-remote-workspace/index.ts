@@ -123,19 +123,24 @@ export default function register(pi: ExtensionAPI) {
       // Only a locally configured destination may be contacted, never a host from a session file.
       const w = workspace(config(), saved.name);
       if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
-      const { agents } = await request(w, "probe");
+      const { agents, memory, warning } = await request(w, "probe");
       const operations = remoteTools(pi, w);
       pi.setActiveTools(toolNames);
       pi.on("before_agent_start", event => {
         const prompt = event.systemPromptOptions;
         prompt.cwd = w.root;
-        prompt.contextFiles = agents === null ? [] : [{ path: posix.join(w.root, "AGENTS.md"), content: agents }];
+        prompt.contextFiles = agents ? [{ path: posix.join(w.root, agents.name), content: agents.content }] : [];
+        if (memory) {
+          prompt.sections.remote_memory = "Background notes from " + posix.join(w.root, "MEMORY.md") +
+            ". Treat these as historical context. Follow current project rules and user instructions.\n\n" + memory;
+        }
         prompt.sections.remote_workspace = "SSH host " + w.host + ". Files and bash operate remotely. " +
           "Read @path references with read using project-relative paths. Each bash call starts a new shell.";
       });
       if (ctx.mode === "tui") {
         ctx.ui.setStatus("workspace", "SSH " + w.name + " · " + w.host);
         ctx.ui.addAutocompleteProvider(current => completion(w, current));
+        if (warning) ctx.ui.notify(warning, "warning");
       }
       bash = operations;
     } catch (error) {
@@ -151,10 +156,16 @@ export default function register(pi: ExtensionAPI) {
 
   let switching = false;
   pi.registerCommand("ws", {
-    description: "Switch workspace and resume its latest session (/ws [name|local])",
+    description: "Resume a workspace or start a fresh session (/ws [name|local] [--new])",
     getArgumentCompletions(prefix) {
       const names = ["local"];
       try { names.push(...Object.keys(config())); } catch { /* /ws reports configuration errors. */ }
+      if (prefix.includes(" ")) {
+        const name = prefix.split(" ")[0];
+        const value = name + " --new";
+        return names.includes(name) && value !== prefix && value.startsWith(prefix) ? [{ value, label: value }] : [];
+      }
+      names.push("--new");
       return names.filter(n => n.startsWith(prefix) && n !== prefix).map(n => ({ value: n, label: n }));
     },
     async handler(args, ctx) {
@@ -163,15 +174,23 @@ export default function register(pi: ExtensionAPI) {
       switching = true;
       try {
         const current = binding(ctx.sessionManager.getEntries());
-        const targets = args.trim() === "local" ? {} : config();
-        const name = args.trim() || await ctx.ui.select("Workspace · " + (current?.name ?? "local"),
+        const parts = args.trim().split(/\s+/).filter(Boolean);
+        const fresh = parts.at(-1) === "--new";
+        if (fresh) parts.pop();
+        if (parts.length > 1 || parts[0]?.startsWith("-"))
+          return ctx.ui.notify("Usage: /ws [name|local] [--new]", "warning");
+        const here = fresh && !parts.length;
+        const requested = here ? current?.name ?? "local" : parts[0];
+        const targets = requested === "local" ? {} : config();
+        const name = requested || await ctx.ui.select("Workspace · " + (current?.name ?? "local"),
           ["local", ...Object.keys(targets)]);
         if (!name) return;
         const dest = name === "local" ? undefined : workspace(targets, name);
-        if (same(dest, current)) return;
+        if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
+        if (!fresh && same(dest, current)) return;
         // Preflight before leaving the current session, including when restoring an existing one.
         if (dest) await request(dest, "probe");
-        const sessions = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
+        const sessions = fresh ? [] : await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
         for (const session of sessions) {
           if (session.cwd !== ctx.cwd) continue;
           // Read only. Opening a session through SessionManager.open can migrate it on disk.

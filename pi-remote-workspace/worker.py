@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 
 MAX_FILE = 16 * 1024 * 1024
+MAX_RULES = 64 * 1024
+MAX_MEMORY = 16 * 1024
 
 
 def inside(root, name):
@@ -26,6 +28,23 @@ def read_file(path, limit):
     if len(data) > limit:
         raise ValueError("File too large (limit %d bytes)" % limit)
     return data
+
+
+def project_context(root):
+    result = {"agents": None, "memory": None}
+    for name in ("AGENTS.md", "agents.md"):
+        path = inside(root, name)
+        if path.exists():
+            result["agents"] = {"name": name, "content": read_file(path, MAX_RULES).decode("utf8")}
+            break
+    # Optional notes must not block a workspace or silently inject a partial document.
+    try:
+        path = inside(root, "MEMORY.md")
+        if path.exists():
+            result["memory"] = read_file(path, MAX_MEMORY).decode("utf8")
+    except (OSError, ValueError, RuntimeError) as error:
+        result["warning"] = "Skipped MEMORY.md: " + str(error)
+    return result
 
 
 def put(path, data, expected=None):
@@ -54,9 +73,7 @@ def main(req):
     if root == Path("/"):
         raise ValueError("Choose a project directory below /")
     if op == "probe":
-        agents = inside(root, "AGENTS.md")
-        content = read_file(agents, 65536).decode("utf8") if agents.exists() else None
-        return {"agents": content}
+        return project_context(root)
     if op == "shell":
         os.execlp("bash", "bash", "-c", data["command"])
     if op not in ("ls", "read", "write"):
