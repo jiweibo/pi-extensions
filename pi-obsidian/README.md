@@ -11,7 +11,7 @@
 ```bash
 dir="$HOME/.pi/agent/extensions/pi-obsidian"
 curl -fsSL --create-dirs \
-  https://raw.githubusercontent.com/jiweibo/pi-extensions/main/pi-obsidian/index.ts \
+  https://raw.githubusercontent.com/jiweibo/pi-extensions/d58a6abed8ff63d7fa9d4ec2d80c7abe4b2e123f/pi-obsidian/index.ts \
   -o "$dir/index.ts.part" && mv -i "$dir/index.ts.part" "$dir/index.ts"
 ```
 
