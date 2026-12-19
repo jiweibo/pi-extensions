@@ -10,7 +10,7 @@
 
 ## 用 curl 按需安装
 
-macOS 和 Linux 可直接复制所需扩展的命令，无需 Git、sudo 或 npm install。安装前可以查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 源码](https://github.com/jiweibo/pi-extensions/tree/main/pi-remote-workspace)。
+macOS 和 Linux 可直接复制所需扩展的命令，无需 Git、sudo 或 npm install。下方下载地址固定到指定提交。安装前可以查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 源码](https://github.com/jiweibo/pi-extensions/tree/95a465bf774bc49e69e26444d41639f50c37d0aa/pi-remote-workspace)。
 
 ### Exit
 
@@ -37,7 +37,7 @@ curl -fsSL --create-dirs \
 ```bash
 (
   set -eu
-  ref=main
+  ref=95a465bf774bc49e69e26444d41639f50c37d0aa
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
