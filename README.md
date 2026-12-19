@@ -6,11 +6,11 @@
 | --- | --- | --- |
 | [Exit](./pi-exit/) | 正常退出 Pi，保留原生 `/quit` | `/exit` |
 | [Recall](./pi-recall/) | 搜索和翻阅当前会话分支里的消息与工具结果 | `/recall` |
-| [Remote Workspace](./pi-remote-workspace/) | SSH 远程开发，切换工作区并恢复各自的会话 | `/ws` |
+| [Remote Workspace](./pi-remote-workspace/) | SSH 远程开发，恢复或新建会话，复用项目规则与记忆 | `/ws`、`/ws --new` |
 
 ## 用 curl 按需安装
 
-macOS 和 Linux 可直接复制所需扩展的命令，无需 Git、sudo 或 npm install。下方下载地址固定到指定提交。安装前可以查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 源码](https://github.com/jiweibo/pi-extensions/tree/95a465bf774bc49e69e26444d41639f50c37d0aa/pi-remote-workspace)。
+macOS 和 Linux 可直接复制所需扩展的命令，无需 Git、sudo 或 npm install。下方下载地址固定到指定提交。安装前可以查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 源码](https://github.com/jiweibo/pi-extensions/tree/5df14fa5f1ab0c2d5169d5fac8a5e2c3cf744d76/pi-remote-workspace)。
 
 ### Exit
 
@@ -32,12 +32,12 @@ curl -fsSL --create-dirs \
 
 ### Remote Workspace
 
-只下载三个运行时文件。全部下载成功后再安装，已存在的目标目录会保留。
+v0.5.0 只下载三个运行时文件。全部下载成功后再安装，已有目标目录会保留。[从旧版更新](./pi-remote-workspace/README.md#更新和卸载)时请先将旧扩展目录移到 `extensions` 之外。
 
 ```bash
 (
   set -eu
-  ref=95a465bf774bc49e69e26444d41639f50c37d0aa
+  ref=5df14fa5f1ab0c2d5169d5fac8a5e2c3cf744d76
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
@@ -59,7 +59,17 @@ curl -fsSL --create-dirs \
 }
 ```
 
-运行 `pi` 后输入 `/ws vllm`，看到状态栏显示 SSH 目标后用 `!pwd` 核对目录。`/ws` 打开选择列表，`/ws local` 返回本地。从同一目录运行 `pi -c` 可以继续最近保存的会话。[连接配置、会话切换与故障处理](./pi-remote-workspace/README.md)
+运行 `pi` 后输入 `/ws vllm`，看到状态栏显示 SSH 目标后用 `!pwd` 核对目录。
+
+| 命令 | 效果 |
+| --- | --- |
+| `/ws` | 选择工作区 |
+| `/ws vllm` | 恢复 vllm 最近保存的会话，首次进入时新建 |
+| `/ws --new` | 在当前工作区新建对话，保留旧会话 |
+| `/ws mma --new` | 在 mma 新建对话 |
+| `/ws local` | 返回本地 |
+
+远程会话优先加载项目根目录的 `AGENTS.md`，缺失时使用 `agents.md`，同时读取可选的 `MEMORY.md`。本地终端在同一启动目录执行 `pi -c` 可继续最近保存的会话。[项目记忆、会话切换与故障处理](./pi-remote-workspace/README.md)
 
 ## 从 Git 仓库安装
 
