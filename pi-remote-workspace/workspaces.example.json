@@ -1,0 +1,23 @@
+{
+  "defaultProject": "mma",
+  "multiplex": true,
+  "projects": {
+    "mma": {
+      "host": "h20",
+      "root": "/workspace/mma",
+      "gpuSeconds": 10
+    },
+    "mma-6000d": {
+      "host": "gpu6000d",
+      "root": "/workspace/mma",
+      "gpuSeconds": 10
+    },
+    "vllm": {
+      "host": "h20",
+      "root": "/workspace/vllm",
+      "conda": { "script": "~/miniconda3/etc/profile.d/conda.sh", "env": "vllm" },
+      "agents": true,
+      "gpuSeconds": 10
+    }
+  }
+}
