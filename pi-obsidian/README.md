@@ -15,7 +15,7 @@
   mkdir -p "$dir"
   tmp=$(mktemp "$dir/.index.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/f52dc79ad30766e313329c3d862c1bbcc129bc9c/pi-obsidian/index.ts -o "$tmp"
+  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/da26b024fd2a24b2eac0c3c13451560ba68419b8/pi-obsidian/index.ts -o "$tmp"
   mv -i "$tmp" "$dir/index.ts"
 )
 ```

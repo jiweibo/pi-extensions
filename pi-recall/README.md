@@ -18,7 +18,7 @@
   mkdir -p "$(dirname "$target")"
   tmp=$(mktemp "$target.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/25a1411e512853f34024ba86646ae4d475331d5b/pi-recall/index.ts -o "$tmp"
+  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/da26b024fd2a24b2eac0c3c13451560ba68419b8/pi-recall/index.ts -o "$tmp"
   mv -i "$tmp" "$target"
 )
 ```
