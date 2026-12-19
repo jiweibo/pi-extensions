@@ -1,22 +1,24 @@
 // Based on Pi 1.10.0 packages/coding-agent/examples/extensions/ssh.ts (MIT).
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, posix, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createBashTool, createEditTool, createReadTool, createWriteTool,
-  type BashOperations, type ExtensionAPI,
+  getAgentDir, parseSessionEntries, SessionManager,
+  type BashOperations, type ExtensionAPI, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
-import { request, type Workspace } from "./transport.ts";
+import { loadConfig, request, workspace, type Workspace } from "./transport.ts";
 
-type Launch = { w: Workspace; names: string[]; next: string; agents: string | null };
+const marker = "pi-remote-workspace";
+const toolNames = ["read", "write", "edit", "bash"];
+const config = () => loadConfig(join(getAgentDir(), "workspaces.json"));
 
 export function remotePath(w: Workspace, path: string) {
-  for (const root of [w.cwd, w.root]) {
-    if (path === root || path.startsWith(root + "/")) return posix.relative(root, path) || ".";
-  }
-  throw Error("Use a project-relative path or a path under " + w.root);
+  const relative = posix.relative(w.root, path);
+  if (relative === ".." || relative.startsWith("../")) throw Error("Path outside " + w.root);
+  return relative || ".";
 }
 
 export function remoteTools(pi: ExtensionAPI, w: Workspace) {
@@ -29,20 +31,20 @@ export function remoteTools(pi: ExtensionAPI, w: Workspace) {
   const write = async (p: string, text: string, expected?: string) => {
     await request(w, "write", { path: remotePath(w, p), text, expected });
   };
-  const read = createReadTool(w.cwd, { operations: {
+  const read = createReadTool(w.root, { operations: {
     access, readFile, detectImageMimeType: async p => {
       const ext = posix.extname(p).toLowerCase().slice(1);
       return /^(?:png|jpe?g|webp|gif|bmp)$/.test(ext) ? "image/" + (ext === "jpg" ? "jpeg" : ext) : null;
     },
   } });
-  const output = createWriteTool(w.cwd, { operations: { mkdir: access, writeFile: write } });
-  const edit = createEditTool(w.cwd);
+  const output = createWriteTool(w.root, { operations: { mkdir: access, writeFile: write } });
+  const edit = createEditTool(w.root);
   // Never pass the local extension context as a replacement for the configured cwd.
   pi.registerTool({ ...read, execute: (id, p, signal, update) => read.execute(id, p, signal, update) });
   pi.registerTool({ ...output, execute: (id, p, signal, update) => output.execute(id, p, signal, update) });
   pi.registerTool({ ...edit, async execute(id, p, signal, update) {
     let expected: string | undefined;
-    const tool = createEditTool(w.cwd, { operations: {
+    const tool = createEditTool(w.root, { operations: {
       access, async readFile(path) {
         const bytes = await readFile(path);
         expected = createHash("sha256").update(bytes).digest("hex");
@@ -51,21 +53,18 @@ export function remoteTools(pi: ExtensionAPI, w: Workspace) {
     } });
     return tool.execute(id, p, signal, update);
   } });
-  pi.registerTool(createBashTool(w.cwd, { operations: bash, exposeSessionEnvironment: false }));
-  pi.on("user_bash", () => ({ operations: bash }));
-  pi.on("tool_call", event => {
-    if (!["read", "write", "edit", "bash"].includes(event.toolName))
-      return { block: true, reason: "Tool is not mapped to the remote workspace" };
-  });
+  pi.registerTool(createBashTool(w.root, { operations: bash, exposeSessionEnvironment: false }));
+  return bash;
 }
 
-export function completion(w: Workspace, current: AutocompleteProvider): AutocompleteProvider {
+export function completion(w: Workspace | undefined, current: AutocompleteProvider): AutocompleteProvider {
   return {
     triggerCharacters: ["@"],
     async getSuggestions(lines, line, col, options) {
       const before = lines[line].slice(0, col);
       const match = before.match(/(?:^|\s)(@(?:"([^"\n]*)|([^\s"]*)))$/u);
       if (!match) return before.startsWith("/") ? current.getSuggestions(lines, line, col, options) : null;
+      if (!w) return null;
       const raw = match[2] ?? match[3], cut = raw.lastIndexOf("/") + 1;
       const dir = raw.slice(0, cut), prefix = raw.slice(cut);
       if (dir.startsWith("/") || dir.split("/").includes("..")) return null;
@@ -85,55 +84,110 @@ export function completion(w: Workspace, current: AutocompleteProvider): Autocom
   };
 }
 
+// A missing marker means local. A damaged marker must never be treated as local.
+function binding(entries: FileEntry[]): Workspace | undefined {
+  const entry = entries.find(e => e.type === "custom" && e.customType === marker);
+  if (entry?.type !== "custom") return;
+  const data = entry.data as Workspace | undefined;
+  if (!data || typeof data.name !== "string" || typeof data.host !== "string" || typeof data.root !== "string")
+    return { name: "?", host: "", root: "" };
+  return data;
+}
+
+function same(a?: Workspace, b?: Workspace) {
+  return a?.name === b?.name && a?.host === b?.host && a?.root === b?.root;
+}
+
 export default function register(pi: ExtensionAPI) {
-  if (!process.env.PIW_LAUNCH) throw Error("Run piw. Do not install index.ts as a global extension.");
-  const { w, names, next, agents }: Launch = JSON.parse(readFileSync(process.env.PIW_LAUNCH, "utf8"));
-  remoteTools(pi, w);
-
-  pi.on("session_before_switch", (event, ctx) => {
-    if (event.targetSessionFile && dirname(resolve(event.targetSessionFile)) !== w.sessions) {
-      ctx.ui.notify("Use /ws to switch projects.", "warning");
-      return { cancel: true };
+  // Pi instantiates the extension again on session replacement and reload.
+  pi.on("session_start", async (_, ctx) => {
+    const saved = binding(ctx.sessionManager.getEntries());
+    if (!saved) return;
+    // Install guards before the first await. Pi otherwise defaults to local execution.
+    let bash: BashOperations | undefined;
+    let reason = "Connecting to SSH workspace…";
+    pi.on("tool_call", event => {
+      if (!bash) return { block: true, reason };
+      if (!toolNames.includes(event.toolName))
+        return { block: true, reason: "Tool is not mapped to the remote workspace" };
+    });
+    pi.on("user_bash", () => bash ? { operations: bash } : {
+      result: { output: reason, exitCode: 1, cancelled: false, truncated: false },
+    });
+    pi.on("input", () => {
+      if (bash) return { action: "continue" };
+      ctx.ui.notify(reason, "error");
+      return { action: "handled" };
+    });
+    try {
+      // Only a locally configured destination may be contacted, never a host from a session file.
+      const w = workspace(config(), saved.name);
+      if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
+      const { agents } = await request(w, "probe");
+      const operations = remoteTools(pi, w);
+      pi.setActiveTools(toolNames);
+      pi.on("before_agent_start", event => {
+        const prompt = event.systemPromptOptions;
+        prompt.cwd = w.root;
+        prompt.contextFiles = agents === null ? [] : [{ path: posix.join(w.root, "AGENTS.md"), content: agents }];
+        prompt.sections.remote_workspace = "SSH host " + w.host + ". Files and bash operate remotely. " +
+          "Read @path references with read using project-relative paths. Each bash call starts a new shell.";
+      });
+      if (ctx.mode === "tui") {
+        ctx.ui.setStatus("workspace", "SSH " + w.name + " · " + w.host);
+        ctx.ui.addAutocompleteProvider(current => completion(w, current));
+      }
+      bash = operations;
+    } catch (error) {
+      reason = "SSH unavailable. Fix the connection/config and /reload, or use /ws local. " + String(error);
+      pi.setActiveTools([]);
+      if (ctx.mode === "tui") {
+        ctx.ui.setStatus("workspace", "SSH unavailable");
+        ctx.ui.addAutocompleteProvider(current => completion(undefined, current));
+      }
+      ctx.ui.notify(reason, "error");
     }
   });
-  pi.on("session_start", (_event, ctx) => {
-    if (ctx.sessionManager.getSessionDir() !== w.sessions || ctx.cwd !== w.cwd) {
-      ctx.ui.notify("Workspace/session mismatch. Restart piw.", "error");
-      return ctx.shutdown();
-    }
-    pi.setActiveTools(["read", "write", "edit", "bash"]);
-    if (ctx.mode !== "tui") return;
-    const status = w.name + " · " + w.host + ":" + w.root + (w.conda ? " [" + w.conda.env + "]" : "");
-    ctx.ui.setStatus("workspace", "SSH " + w.name + " · " + w.host);
-    ctx.ui.notify("Remote Workspace · " + status + " · /ws", "info");
-    ctx.ui.addAutocompleteProvider(current => completion(w, current));
-  });
-  pi.on("before_agent_start", event => {
-    const prompt = event.systemPromptOptions;
-    prompt.cwd = w.root;
-    prompt.contextFiles = agents === null ? [] : [{ path: posix.join(w.root, "AGENTS.md"), content: agents }];
-    prompt.sections.remote_workspace = "SSH host " + w.host + ". Files and bash operate remotely. " +
-      "Read @path references with read using project-relative paths. Each bash call starts a new shell.";
-  });
 
-  // piw disables global extensions. Keep this command available in standalone installs.
-  pi.registerCommand("exit", {
-    description: "退出 Pi（保留 /quit）",
-    async handler(args, ctx) {
-      if (args.trim()) return ctx.ui.notify("用法 /exit", "warning");
-      ctx.shutdown();
-    },
-  });
+  let switching = false;
   pi.registerCommand("ws", {
-    description: "Switch remote project (reopens Pi and resumes the target session)",
-    getArgumentCompletions: s => names.includes(s.trim()) ? null : names.filter(n => n.startsWith(s)).map(n => ({ value: n, label: n })),
+    description: "Switch workspace and resume its latest session (/ws [name|local])",
+    getArgumentCompletions(prefix) {
+      const names = ["local"];
+      try { names.push(...Object.keys(config())); } catch { /* /ws reports configuration errors. */ }
+      return names.filter(n => n.startsWith(prefix) && n !== prefix).map(n => ({ value: n, label: n }));
+    },
     async handler(args, ctx) {
-      if (ctx.mode !== "tui" || !ctx.isIdle()) return ctx.ui.notify("Switch in an idle terminal.", "warning");
-      const dest = args.trim() || await ctx.ui.select("Workspace · " + w.name, names);
-      if (!dest || dest === w.name) return;
-      if (!names.includes(dest)) return ctx.ui.notify("Unknown project", "error");
-      writeFileSync(next, dest, { flag: "wx", mode: 0o600 });
-      ctx.shutdown();
+      if (ctx.mode !== "tui" || switching || !ctx.isIdle()) return ctx.ui.notify("Switch in an idle terminal.", "warning");
+      if (!ctx.sessionManager.getSessionDir()) return ctx.ui.notify("/ws requires saved Pi sessions.", "warning");
+      switching = true;
+      try {
+        const current = binding(ctx.sessionManager.getEntries());
+        const targets = args.trim() === "local" ? {} : config();
+        const name = args.trim() || await ctx.ui.select("Workspace · " + (current?.name ?? "local"),
+          ["local", ...Object.keys(targets)]);
+        if (!name) return;
+        const dest = name === "local" ? undefined : workspace(targets, name);
+        if (same(dest, current)) return;
+        // Preflight before leaving the current session, including when restoring an existing one.
+        if (dest) await request(dest, "probe");
+        const sessions = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
+        for (const session of sessions) {
+          if (session.cwd !== ctx.cwd) continue;
+          // Read only. Opening a session through SessionManager.open can migrate it on disk.
+          const entries = parseSessionEntries(await readFile(session.path, "utf8"));
+          if (!same(binding(entries), dest)) continue;
+          if (!ctx.isIdle()) return;
+          await ctx.switchSession(session.path);
+          return;
+        }
+        if (!ctx.isIdle()) return;
+        await ctx.newSession({ async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); } });
+      } catch (error) {
+        ctx.ui.notify(String(error), "error");
+      } finally {
+        switching = false;
+      }
     },
   });
 }

@@ -14,7 +14,7 @@ sh install.sh pi-exit
 
 入口位于 `~/.pi/agent/extensions/pi-exit/index.ts`。重启 Pi 或输入 `/reload` 即可生效。临时试用可执行 `pi --no-extensions -e ./pi-exit/index.ts`。
 
-Remote Workspace 的启动器关闭全局扩展，0.2.1 起独立提供同一命令。使用 `piw` 时请更新 [Remote Workspace](../pi-remote-workspace/)。
+[Remote Workspace](../pi-remote-workspace/) 和 Exit 可以同时安装。远程会话也可以用 `/exit` 退出。
 
 ## 验证
 

@@ -51,7 +51,7 @@ export default function (pi) {
             install()
             for name in ["pi-exit", "pi-recall"]:
                 assert (extensions / name / "index.ts").read_bytes() == (ROOT / name / "index.ts").read_bytes()
-            assert not (extensions / "pi-remote-workspace").exists()
+            assert (extensions / "pi-remote-workspace/index.ts").is_file()
             send("/reload")
             p.expect_exact("Reloaded keybindings")
             send("/recall")

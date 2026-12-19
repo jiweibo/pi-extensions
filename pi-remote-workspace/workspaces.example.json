@@ -1,7 +1,4 @@
 {
-  "defaultProject": "api",
-  "projects": {
-    "api": { "host": "dev", "root": "/workspace/api" },
-    "web": { "host": "dev", "root": "/workspace/web" }
-  }
+  "vllm": { "host": "dev-server", "root": "/workspace/vllm" },
+  "mma":  { "host": "dev-server", "root": "/workspace/MMA" }
 }

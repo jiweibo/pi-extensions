@@ -1,10 +1,9 @@
-"""One request, one SSH process. Sent by piw over SSH, never installed on the server."""
+"""One request, one SSH process. Sent over SSH without installing anything on the server."""
 import base64
 import hashlib
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -48,26 +47,18 @@ def put(path, data, expected=None):
                 temp.unlink()
 
 
-def shell(command, conda):
-    if not conda:
-        return ["bash", "-c", command]
-    # Positional parameters keep paths and environment names out of shell syntax.
-    return ["bash", "-c", 'source "$1" && conda activate "$2" && exec bash -c "$3"',
-            "piw", os.path.expanduser(conda["script"]), conda["env"], command]
-
-
 def main(req):
     op, data = req["op"], req["data"]
     os.chdir(req["root"])
     root = Path.cwd()
+    if root == Path("/"):
+        raise ValueError("Choose a project directory below /")
     if op == "probe":
-        agents = inside(root, "AGENTS.md") if req["agents"] else None
-        content = read_file(agents, 65536).decode("utf8") if agents and agents.exists() else None
-        if req.get("conda"):
-            subprocess.run(shell("true", req["conda"]), stdout=sys.stderr, check=True, timeout=20)
-        return {"agents": content, "root": str(root)}
+        agents = inside(root, "AGENTS.md")
+        content = read_file(agents, 65536).decode("utf8") if agents.exists() else None
+        return {"agents": content}
     if op == "shell":
-        os.execvp("bash", shell(data["command"], req.get("conda")))
+        os.execlp("bash", "bash", "-c", data["command"])
     if op not in ("ls", "read", "write"):
         raise ValueError("Unknown operation")
     path = inside(root, data["path"])
@@ -95,5 +86,5 @@ def main(req):
 try:
     print(json.dumps(main(json.load(sys.stdin))))
 except Exception as e:
-    print("piw:", e, file=sys.stderr)
+    print("SSH workspace:", e, file=sys.stderr)
     sys.exit(1)

@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
@@ -35,13 +36,13 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if i <= len(CALLS):
-            name, args = CALLS[i-1]
+        if 2 <= i <= len(CALLS) + 1:
+            name, args = CALLS[i-2]
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function",
                      "id": "call_" + str(i), "function": {"name": name, "arguments": json.dumps(args)}}]}
         else:
             delta = {"role": "assistant", "content": "SYNTHETIC_REPLY_" + str(i)}
-        for part, end in [(delta, None), ({}, "tool_calls" if i <= len(CALLS) else "stop")]:
+        for part, end in [(delta, None), ({}, "tool_calls" if "tool_calls" in delta else "stop")]:
             chunk = {"id": "test" + str(i), "object": "chat.completion.chunk", "created": int(time.time()),
                      "model": "test", "choices": [{"index": 0, "delta": part, "finish_reason": end}]}
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
@@ -89,133 +90,165 @@ SetEnv HOME={d}/remote-home
 
 
 def run(d, mode, port):
-    home, a, b = d/"local", d/"remote A", d/"remote B"
-    for folder in [home, a, b, d/"remote-home"]:
-        folder.mkdir()
-    (a/"AGENTS.md").write_text("REMOTE_A_CONTEXT")
-    (a/"demo.txt").write_text("only on A")
-    (b/"AGENTS.md").write_text("REMOTE_B_CONTEXT")
-    (d/"conda.sh").write_text('conda() { [[ "$1" == activate ]] && export CONDA_DEFAULT_ENV="$2"; }\n')
-    config = {"defaultProject": "api", "multiplex": "--mux" in sys.argv or "--fallback" in sys.argv, "sshConfig": str(d/"config"),
-              "projects": {"api": {"host": "loopA", "root": str(a)}, "web": {"host": "loopB", "root": str(b),
-                           "conda": {"script": str(d/"conda.sh"), "env": "cuda-qa"}}}}
-    env = dict(HOME=str(home), LANG="C.UTF-8", TERM="xterm-256color", PI_OFFLINE="1",
-               PATH=str(HERE/"node_modules/.bin") + ":" + os.environ["PATH"], NO_PROXY="127.0.0.1")
-    subprocess.run(["sh", "install.sh"], check=True, env=env, cwd=HERE)
-    target = home/".config/pi-remote/workspaces.json"
-    target.write_text(json.dumps(config))
-    subprocess.run(["sh", "install.sh"], check=True, env=env, cwd=HERE)
-    assert json.loads(target.read_text()) == config
+    home, local, a, b = d/"home", d/"local", d/"remote A", d/"remote B"
     agent = home/".pi/agent"
-    agent.mkdir(parents=True, exist_ok=True)
+    for folder in [home, local, a, b, d/"remote-home", d/"bin"]:
+        folder.mkdir()
+    (local/"AGENTS.md").write_text("RULE_LOCAL")
+    (a/"AGENTS.md").write_text("RULE_REMOTE_A")
+    (a/"demo.txt").write_text("on A")
+    (b/"AGENTS.md").write_text("RULE_REMOTE_B")
+
+    # OpenSSH normally gets a user's home from passwd, even when HOME is set.
+    # Route the real client through the fixture config without touching ~/.ssh.
+    ssh = d/"bin/ssh"
+    ssh.write_text("#!/bin/sh\nexec " + shlex.quote(shutil.which("ssh")) +
+                   " -F " + shlex.quote(str(d/"config")) + ' "$@"\n')
+    ssh.chmod(0o700)
+    env = dict(HOME=str(home), TERM="xterm-256color", LANG="C.UTF-8", PI_OFFLINE="1",
+               PATH=os.pathsep.join([str(d/"bin"), str(HERE/"node_modules/.bin"), os.environ["PATH"]]),
+               NO_PROXY="127.0.0.1")
+    subprocess.run(["sh", "install.sh"], cwd=HERE.parent, env=env, check=True)
+    config = {"a": {"host": "loopA", "root": str(a)}, "b": {"host": "loopB", "root": str(b)}}
+    target = agent/"workspaces.json"
+    target.write_text(json.dumps(config))
     (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
         "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions", "apiKey": "test-only",
         "models": [{"id": "test"}]}}}))
-    launch = str(home/".local/bin/piw")
+    # Observe the real extension lifecycle without adding a status to ordinary local Pi sessions.
+    (agent/"extensions/observer.ts").write_text("""
+export default function(pi) {
+  pi.on("session_start", (_, ctx) => {
+    if (!ctx.sessionManager.getEntries().some(e => e.customType === "pi-remote-workspace"))
+      ctx.ui.setStatus("observer", "TEST_LOCAL_SESSION");
+  });
+}
+""")
 
-    if config["multiplex"]:
-        probe = subprocess.run([launch, "--doctor"], text=True, capture_output=True, env=env, timeout=40)
-        expected = "disabled" if "--fallback" in sys.argv else "active"
-        assert probe.returncode == 0 and "OpenSSH master: " + expected in probe.stdout, probe.stderr + probe.stdout
-        print("Master check", expected, flush=True)
+    def start(*args):
+        return pexpect.spawn("pi", ["--offline", "--model", "mock/test", "--tui-mode", mode,
+                                   *args], env=env, cwd=str(local),
+                             encoding="utf-8", codec_errors="replace", timeout=18, dimensions=(36, 140))
 
-    def start(fresh):
-        args = ["--offline", "--model", "mock/test", "--tui-mode", mode]
-        if fresh:
-            args.append("--new")
-        return pexpect.spawn(launch, args, encoding="utf-8", codec_errors="replace",
-                             dimensions=(32, 140), timeout=16, env=env)
-
-    def send(s):
-        p.send(s)
+    def send(text):
+        p.send(text)
         time.sleep(.25)
         p.send("\r")
 
-    def expect(s):
-        p.expect_exact(s)
-        print("OK", s, flush=True)
-        time.sleep(.5)
+    def expect(text):
+        p.expect_exact(text)
+        print("OK", text, flush=True)
+        time.sleep(.45)
 
-    p = start(True)
+    def verify(*included, absent):
+        messages = str(SEEN[-1]["messages"])
+        for value in included:
+            assert value in messages, value
+        for value in absent:
+            assert value not in messages, value
+
+    p = start()
     try:
-        expect("Remote Workspace")
+        expect("TEST_LOCAL_SESSION")
+        send("remember LOCAL")
+        expect("SYNTHETIC_REPLY_1")
+        verify("RULE_LOCAL", absent=["RULE_REMOTE_A", "RULE_REMOTE_B"])
+        send("/ws a")
+        expect("SSH a · loopA")
         p.send("@dem")
         expect("demo.txt")
         p.send("\x1b")
-        time.sleep(.3)
+        time.sleep(.35)
         p.send("\x15")
-        time.sleep(.3)
-        send("first A context")
-        expect("SYNTHETIC_REPLY_5")
+        time.sleep(.35)
+        send("remember PROJECT_A")
+        expect("SYNTHETIC_REPLY_6")
+        verify("RULE_REMOTE_A", "remember PROJECT_A", str(a), absent=["RULE_LOCAL", "remember LOCAL"])
         assert (a/"pi-generated.txt").read_text() == "changed\n"
-        assert not (b/"pi-generated.txt").exists()
-        assert {t["function"]["name"] for t in SEEN[0]["tools"]} == {"read", "edit", "write", "bash"}
-        assert "REMOTE_A_CONTEXT" in str(SEEN[0]["messages"])
-        for request in SEEN[3:5]:
+        assert not (local/"pi-generated.txt").exists() and not (b/"pi-generated.txt").exists()
+        assert {t["function"]["name"] for t in SEEN[1]["tools"]} == {"read", "edit", "write", "bash"}
+        for request in SEEN[4:6]:
             assert request["messages"][-1]["content"] == "changed\n"
 
-        send("/ws web")
-        expect("SSH web · loopB")
-        send('!echo "$CONDA_DEFAULT_ENV" && pwd')
-        expect("cuda-qa")
+        send("/ws b")
+        expect("SSH b · loopB")
+        send("!pwd")
         expect(str(b))
-        send("first B context")
-        expect("SYNTHETIC_REPLY_6")
-        payload = str(SEEN[-1]["messages"])
-        assert "REMOTE_B_CONTEXT" in payload and "first B context" in payload
-        assert "first A context" not in payload and "REMOTE_A_CONTEXT" not in payload
-        assert "pi-generated.txt" not in payload
-
-        (a/"AGENTS.md").write_text("UPDATED_RULE_A")
-        send("/ws api")
-        expect("SSH api · loopA")
-        send("second A context")
+        send("remember PROJECT_B")
         expect("SYNTHETIC_REPLY_7")
-        payload = str(SEEN[-1]["messages"])
-        assert "first A context" in payload and "pi-generated.txt" in payload
-        assert "UPDATED_RULE_A" in payload and "first B context" not in payload
-        assert "REMOTE_B_CONTEXT" not in payload and "cuda-qa" not in payload
-
-        send("/ws web")
-        expect("SSH web · loopB")
-        send("second B context")
+        verify("RULE_REMOTE_B", "remember PROJECT_B",
+               absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_A", "remember PROJECT_A", "pi-generated.txt"])
+        (a/"AGENTS.md").write_text("NEW_RULE_A")
+        send("/ws a")
+        expect("SSH a · loopA")
+        send("return A")
         expect("SYNTHETIC_REPLY_8")
-        payload = str(SEEN[-1]["messages"])
-        assert "first B context" in payload and "REMOTE_B_CONTEXT" in payload
-        assert "second A context" not in payload and "UPDATED_RULE_A" not in payload
+        verify("NEW_RULE_A", "remember PROJECT_A", "pi-generated.txt", "return A",
+               absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_B", "remember PROJECT_B"])
+        send("/ws local")
+        expect("TEST_LOCAL_SESSION")
+        send("!pwd")
+        expect(str(local))
+        send("back home")
+        expect("SYNTHETIC_REPLY_9")
+        verify("remember LOCAL", "RULE_LOCAL", "back home",
+               absent=["NEW_RULE_A", "RULE_REMOTE_B", "remember PROJECT_A", "remember PROJECT_B"])
+
+        send("/ws b")
+        expect("SSH b · loopB")
+        send("remember again")
+        expect("SYNTHETIC_REPLY_10")
+        verify("remember PROJECT_B", "RULE_REMOTE_B", absent=["remember LOCAL", "remember PROJECT_A"])
         send("/exit")
         p.expect(pexpect.EOF)
         p.close()
-        assert p.exitstatus == 0 and len(SEEN) == 8
+        assert p.exitstatus == 0
+        p = start("-c")
+        expect("SSH b · loopB")
+        send("resumed")
+        expect("SYNTHETIC_REPLY_11")
+        verify("remember PROJECT_B", "RULE_REMOTE_B", "remember again", absent=["remember LOCAL", "remember PROJECT_A"])
 
-        p = start(False)
-        expect("SSH api · loopA")
-        send("resume default workspace")
-        expect("SYNTHETIC_REPLY_9")
-        payload = str(SEEN[-1]["messages"])
-        assert "second A context" in payload and "second B context" not in payload
+        # Refuse the temporary SSH server, then verify the failed switch kept B.
+        (d/"known").rename(d/"disabled")
+        send("!touch never-local")
+        expect("Host key verification failed")
+        assert not (local/"never-local").exists() and not (b/"never-local").exists()
+        send("/ws a")
+        expect("Host key verification failed")
+        (d/"disabled").rename(d/"known")
+        send('!echo AFTER_$(basename "$PWD")')
+        expect("AFTER_remote B")
         send("/quit")
         p.expect(pexpect.EOF)
         p.close()
-        state = home/".pi/rw"
-        assert not list(state.glob("launch-*"))
-        assert len(list(state.glob("*/sessions/*.jsonl"))) == 2
 
-        p = start(True)
-        expect("SSH api · loopA")
-        send("fresh A context")
-        expect("SYNTHETIC_REPLY_10")
-        payload = str(SEEN[-1]["messages"])
-        assert "UPDATED_RULE_A" in payload and "fresh A context" in payload
-        assert "second A context" not in payload and "first B context" not in payload
+        # The same alias must not silently rebind an old session to a new root.
+        target.write_text(json.dumps({**config, "b": {**config["b"], "root": str(a)}}))
+        p = start("-c")
+        expect("SSH unavailable")
+        send("!touch forbidden")
+        expect("Fix the connection/config")
+        time.sleep(.4)
+        assert not any((folder/"forbidden").exists() for folder in (a, b, local))
+        target.write_text(json.dumps(config))
+        send("/reload")
+        expect("SSH b · loopB")
+        send('!echo RESTORED_$(basename "$PWD")')
+        expect("RESTORED_remote B")
+        target.unlink()
+        send("/reload")
+        expect("SSH unavailable")
+        send("/ws local")
+        expect("TEST_LOCAL_SESSION")
+        send("!pwd")
+        expect(str(local))
         send("/quit")
         p.expect(pexpect.EOF)
-        print("PASS", mode, "A -> B -> A -> B, resume, --new")
+        assert len(SEEN) == 11
+        print("PASS", mode, "native sessions, pi -c, SSH failure and changed config")
     finally:
         p.close(force=True)
-        if config["multiplex"]:
-            for f in (home/".pi/rw/cm").glob("*"):
-                subprocess.run(["ssh", "-S", str(f), "-O", "exit", "-F", str(d/"config"), "loopA"], timeout=3)
 
 
 if __name__ == "__main__":

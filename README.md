@@ -1,18 +1,18 @@
 # Pi Extensions
 
+三个扩展都由 Pi 原生加载。安装后直接运行 `pi`，已经打开的 Pi 可以执行 `/reload`。
+
 | 扩展 | 用途 | 命令 |
 | --- | --- | --- |
 | [Exit](./pi-exit/) | 正常退出 Pi，保留原生 `/quit` | `/exit` |
 | [Recall](./pi-recall/) | 搜索和翻阅当前会话分支里的消息与工具结果 | `/recall` |
-| [Remote Workspace](./pi-remote-workspace/) | 通过 SSH 操作远端项目，切换工作区并恢复各自的会话 | `piw`、`/ws`、`/exit` |
+| [Remote Workspace](./pi-remote-workspace/) | SSH 远程开发，切换工作区并恢复各自的会话 | `/ws` |
 
 ## 用 curl 按需安装
 
-macOS 和 Linux 可直接复制所需扩展的命令，无需 Git 或 npm install。以下命令固定到已验证的提交。可先查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 0.3.0 源码](https://github.com/jiweibo/pi-extensions/tree/286aed55fc75e3f9909ca6eed2ce9c75cfb99bba/pi-remote-workspace) 再安装。
+macOS 和 Linux 可直接复制所需扩展的命令，无需 Git、sudo 或 npm install。安装前可以查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 源码](https://github.com/jiweibo/pi-extensions/tree/main/pi-remote-workspace)。
 
 ### Exit
-
-在普通 Pi 中增加 `/exit`。`piw` 0.2.1 起已内置该命令。
 
 ```bash
 dir="$HOME/.pi/agent/extensions/pi-exit"
@@ -23,8 +23,6 @@ curl -fsSL --create-dirs \
 
 ### Recall
 
-在普通 Pi 中增加 `/recall` 和 `/recall --tools`。
-
 ```bash
 dir="$HOME/.pi/agent/extensions/pi-recall"
 curl -fsSL --create-dirs \
@@ -32,57 +30,54 @@ curl -fsSL --create-dirs \
   -o "$dir/index.ts.part" && mv -i "$dir/index.ts.part" "$dir/index.ts"
 ```
 
-安装 Exit 或 Recall 后，在 Pi 中执行 `/reload` 或重启。下载成功才会替换入口，已有 `index.ts` 时 `mv -i` 会先询问。若原来用的是 `~/.pi/agent/extensions/pi-recall.ts` 等同名单文件，请先将旧版移出扩展目录，避免命令注册两次。
-
-要跟踪最新代码，可将上面两个单文件地址中的提交号换成 `main`。卸载时移走对应的 `index.ts`，再执行 `/reload`。
-
 ### Remote Workspace
 
-0.3.0 专注于远端文件、命令和工作区切换。运行 `piw` 后用 `/ws` 选择项目，切回时继续该项目的对话。下面的命令只解压远程工作区目录并运行其[安装脚本](https://github.com/jiweibo/pi-extensions/blob/286aed55fc75e3f9909ca6eed2ce9c75cfb99bba/pi-remote-workspace/install.sh)。不会将远程工具放入全局扩展目录。
+只下载三个运行时文件。全部下载成功后再安装，已存在的目标目录会保留。
 
 ```bash
 (
-  set -e
-  ref=286aed55fc75e3f9909ca6eed2ce9c75cfb99bba
-  tmp=$(mktemp -d)
+  set -eu
+  ref=main
+  dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
+  mkdir -p "$HOME/.pi/agent/extensions"
+  tmp=$(mktemp -d "$HOME/.pi/agent/.remote.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
-  curl -fsSL "https://codeload.github.com/jiweibo/pi-extensions/tar.gz/$ref" -o "$tmp/repo.tar.gz"
-  tar -xzf "$tmp/repo.tar.gz" -C "$tmp" "pi-extensions-$ref/pi-remote-workspace"
-  sh "$tmp/pi-extensions-$ref/pi-remote-workspace/install.sh"
+  for file in index.ts transport.ts worker.py; do
+    curl -fsSL "https://raw.githubusercontent.com/jiweibo/pi-extensions/$ref/pi-remote-workspace/$file" -o "$tmp/$file"
+  done
+  mv "$tmp" "$dir"
 )
 ```
 
-安装后执行 `export PATH="$HOME/.local/bin:$PATH"` 和 `piw --list`。首次连接前，请按 [Remote Workspace 配置说明](./pi-remote-workspace/README.md) 修改 `~/.config/pi-remote/workspaces.json`。升级前退出 `piw`，重新安装后原配置和会话目录保持不变。旧版后台进程请登录服务器管理。
+编辑本机 `~/.pi/agent/workspaces.json`，将示例中的 SSH 别名和项目目录换成实际值。
+
+```json
+{
+  "vllm": { "host": "dev-server", "root": "/workspace/vllm" },
+  "mma":  { "host": "dev-server", "root": "/workspace/MMA" }
+}
+```
+
+运行 `pi` 后输入 `/ws vllm`，看到状态栏显示 SSH 目标后用 `!pwd` 核对目录。`/ws` 打开选择列表，`/ws local` 返回本地。从同一目录运行 `pi -c` 可以继续最近保存的会话。[连接配置、会话切换与故障处理](./pi-remote-workspace/README.md)
 
 ## 从 Git 仓库安装
 
-已在 Pi 1.10.0 上测试。安装前请确保终端可以运行 `pi`。
-
-首次下载并安装 Exit 和 Recall，可直接执行以下命令。
+已用 Pi 1.10.0 验证。克隆仓库后按需安装。
 
 ```bash
-git clone --depth 1 https://github.com/jiweibo/pi-extensions.git && sh pi-extensions/install.sh
+git clone --depth 1 https://github.com/jiweibo/pi-extensions.git
+cd pi-extensions
+sh install.sh pi-remote-workspace
 ```
 
-已有仓库时，在仓库根目录执行 `sh install.sh`。也可以单独安装其中一个。
+| 安装范围 | 在仓库根目录执行 |
+| --- | --- |
+| Exit | `sh install.sh pi-exit` |
+| Recall | `sh install.sh pi-recall` |
+| Remote Workspace | `sh install.sh pi-remote-workspace` |
+| 三个扩展 | `sh install.sh` |
 
-| 只安装 | 在仓库根目录执行 | 默认安装位置 |
-| --- | --- | --- |
-| Exit | `sh install.sh pi-exit` | `~/.pi/agent/extensions/pi-exit/index.ts` |
-| Recall | `sh install.sh pi-recall` | `~/.pi/agent/extensions/pi-recall/index.ts` |
+脚本只复制运行时文件到 `~/.pi/agent/extensions/<扩展名>/`，不会创建工作区配置或修改 PATH。重复安装相同内容会跳过。如果发现本地修改，脚本会在复制前停止。
 
-在正在运行的 Pi 中输入 `/reload`，或重启 Pi。用 `/recall` 打开历史，按 Esc 返回，再输入 `/exit` 退出。
-
-脚本只复制扩展入口，不需要 sudo 或 npm install。重复安装相同内容会跳过，包括已有的同名单文件版本。如果目标文件内容不同，脚本会停止，先把旧文件备份到扩展目录外再安装。卸载时移走对应的入口文件并重新加载。
-
-### 从本地源码安装 Remote Workspace
-
-`piw` 使用独立启动器和工作区配置。请在仓库根目录运行专用安装脚本，避免把远程文件工具加载到常规 Pi 会话。
-
-```bash
-sh pi-remote-workspace/install.sh
-export PATH="$HOME/.local/bin:$PATH"
-piw --list
-```
-
-首次连接前，请按 [安装与配置说明](./pi-remote-workspace/README.md) 修改 `~/.config/pi-remote/workspaces.json`。已有用户更新仓库后重跑专用安装脚本即可。`piw` 从 0.2.1 开始内置 `/exit`，仍会关闭全局扩展的自动加载。
+更新或卸载时，先切回本地并退出 Pi，将对应的扩展目录移到 `extensions` 外。更新时重新安装即可。请避免同时保留同名的单文件和目录版扩展。
