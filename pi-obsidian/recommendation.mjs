@@ -36,7 +36,7 @@ function terms(text, { normalize = true, compounds = true } = {}) {
 
 function ngrams(value) {
   const compact = String(value).normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-  const size = compact.length <= 5 ? 2 : 3;
+  const size = compact.length <= 3 ? 2 : 3;
   const result = new Set();
   for (let i = 0; i <= compact.length - size; i++) result.add(compact.slice(i, i + size));
   return result;
@@ -110,7 +110,7 @@ export async function recommend(root, title, body, strategy = "hybrid") {
     throw new Error("Unknown recommendation strategy");
   }
   const query = makeQuery(title, body, strategy);
-  const queue = [{ path: "", direct: new Map(), parent: new Map(), notes: [] }];
+  const queue = [{ path: "", direct: new Map(), parent: new Map(), notes: [], scanned: false }];
   const documents = [];
   let totalLabels = 0;
   let remaining = MAX_ENTRIES;
@@ -130,7 +130,7 @@ export async function recommend(root, title, body, strategy = "hybrid") {
           if (queue.length >= MAX_DIRECTORIES) { partial = true; continue; }
           const direct = labelFeatures(entry.name, query, strategy === "normalize" || strategy === "ngram" ? 1 : 2);
           for (const term of direct.keys()) documents.push(term);
-          queue.push({ path: join(folder.path, entry.name), direct, parent: folder.direct, notes: [] });
+          queue.push({ path: join(folder.path, entry.name), direct, parent: folder.direct, notes: [], scanned: false });
         } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
           totalLabels++;
           const features = labelFeatures(entry.name.slice(0, -3), query, 1);
@@ -138,6 +138,7 @@ export async function recommend(root, title, body, strategy = "hybrid") {
           if (features.size) folder.notes.push(features);
         }
       }
+      folder.scanned = true;
     } catch (error) {
       if (!["EACCES", "ENOENT", "ENOTDIR", "EPERM"].includes(error?.code ?? "")) throw error;
       partial = true;
@@ -153,6 +154,7 @@ export async function recommend(root, title, body, strategy = "hybrid") {
   ]));
   const matches = [];
   for (const folder of queue.slice(1)) {
+    if (!folder.scanned) continue;
     const direct = featureScore(folder.direct, idf, strategy);
     const parent = featureScore(folder.parent, idf, strategy);
     const nearby = folder.notes.reduce((best, note) => Math.max(best, featureScore(note, idf, strategy)), 0);
