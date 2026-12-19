@@ -22,7 +22,7 @@ function terms(text, { normalize = true, compounds = true } = {}) {
   const found = new Set();
   const sources = normalize ? [raw, prepared] : [raw];
   for (const source of sources) {
-    for (const { segment, isWordLike } of segmenter.segment(source.toLowerCase().replace(/[_-]+/g, " "))) {
+    for (const { segment, isWordLike } of segmenter.segment(source.toLowerCase().replace(normalize ? /[_-]+/g : /_/g, " "))) {
       if (isWordLike && segment.length > 1 && !/^\d+$/.test(segment)) found.add(segment);
     }
   }
@@ -98,7 +98,7 @@ function labelFeatures(label, query, fieldWeight) {
 function featureScore(features, idf, strategy) {
   let total = 0;
   for (const [term, value] of features) {
-    const importance = strategy === "weighted" || strategy === "hybrid" ? (idf.get(term) ?? 1) : 1;
+    const importance = strategy === "hybrid" ? (idf.get(term) ?? 1) : 1;
     total += value * importance;
   }
   return total;
