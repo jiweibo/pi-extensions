@@ -1,19 +1,29 @@
 # Pi Recall
 
-在 Pi 交互终端中按关键词搜索当前会话分支的历史消息。结果在独立浮层中展示，不依赖终端或 tmux 的滚动历史。
+在 Pi 交互终端中按关键词搜索当前会话分支的历史消息。`/recall` 会临时占满当前终端窗格，即使消息只有一行，也会遮住原对话和输入框。按 Esc 或 `q` 返回 Pi。普通模式和全屏模式都可用，无需依赖终端或 tmux 的滚动历史。
 
 ## 安装
 
-用 curl 直接安装，已有 `index.ts` 时会询问是否覆盖。
+以下命令可以首次安装，也可以更新已有版本。默认安装到 `~/.pi/agent/extensions/pi-recall/index.ts`。如果之前安装的是单文件 `pi-recall.ts`，则更新原文件。出现覆盖提示时，确认没有需要保留的本地修改再输入 `y`。
 
 ```bash
-dir="$HOME/.pi/agent/extensions/pi-recall"
-curl -fsSL --create-dirs \
-  https://raw.githubusercontent.com/jiweibo/pi-extensions/6b67356b11930e3fa72d395aaa8abb6926cabd8a/pi-recall/index.ts \
-  -o "$dir/index.ts.part" && mv -i "$dir/index.ts.part" "$dir/index.ts"
+(
+  set -eu
+  base="$HOME/.pi/agent/extensions/pi-recall"
+  target="$base/index.ts"
+  if [ -f "$base.ts" ]; then
+    if [ -e "$target" ]; then echo "检测到两份 Recall，请先移走旧副本。" >&2; exit 1; fi
+    target="$base.ts"
+  fi
+  mkdir -p "$(dirname "$target")"
+  tmp=$(mktemp "$target.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/25a1411e512853f34024ba86646ae4d475331d5b/pi-recall/index.ts -o "$tmp"
+  mv -i "$tmp" "$target"
+)
 ```
 
-已有源码时，也可以在仓库根目录执行以下命令。
+已有源码时，也可以在仓库根目录执行以下命令首次安装。脚本会保留内容不同的已有文件，升级请用上面的命令。
 
 ```bash
 sh install.sh pi-recall
@@ -31,7 +41,18 @@ sh install.sh pi-recall
 | `/recall 关键词` | 查找包含关键词的消息 |
 | `/recall --tools 关键词` | 同时查找已记录的 Shell 命令、输出和工具结果文本 |
 
-用左右方向键切换匹配消息，上下方向键滚动，PgUp 和 PgDn 翻页，`g` 和 `G` 跳到首尾，Esc 或 `q` 退出。
+顶部显示当前消息序号、角色和关键词。匹配行左侧标有 `▸`，长消息右侧有滚动条。窄窗口会精简底部快捷键提示，所有按键仍可用。
+
+| 按键 | 操作 |
+| --- | --- |
+| ← / → | 上一条更早的消息 / 下一条更新的消息 |
+| ↑ / ↓ | 按行滚动 |
+| PgUp / PgDn | 翻页 |
+| `g` / `G` | 跳到消息开头 / 结尾 |
+| `m` | 切换助手回答的 Markdown 排版与原文 |
+| Esc / `q` / Ctrl+C | 退出回看，恢复原界面 |
+
+助手回答使用 Pi 自带的 Markdown 排版。匹配的链接地址或 Markdown 标记被排版隐藏时，自动显示原文。用户消息、Shell 输出和工具结果按原文显示。
 
 回看只读取当前分支已有的文本，不调用模型，不写入新的对话消息。
 
@@ -46,6 +67,24 @@ python3 -m venv .venv
 .venv/bin/python pi-recall/tests/test_ui.py regular
 ```
 
-测试覆盖中英文搜索、翻页、跳转、终端尺寸变化、两种退出方式和工具输出过滤。
+交互测试覆盖中英文搜索、Markdown 切换、翻页、跳转、终端尺寸变化、退出和工具输出过滤。
+
+以下测试使用 Pi 的界面合成函数检查每行的占用宽度，覆盖长消息切换到短消息、空白行、窄窗和中文字符。依赖安装在临时目录中。
+
+```bash
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir "$tmp/tests"
+  cp pi-recall/index.ts "$tmp/"
+  cp pi-recall/tests/view.test.mjs "$tmp/tests/"
+  cd "$tmp"
+  echo '{"type":"module","private":true}' > package.json
+  npm install --ignore-scripts --no-audit --no-fund --no-save \
+    @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-tui@1.10.0
+  node --test tests/view.test.mjs
+)
+```
 
 [返回扩展列表](../README.md)
