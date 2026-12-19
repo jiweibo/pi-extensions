@@ -30,8 +30,10 @@ test("normalizes KV Cache/KVCache and CUDA Graph/CudaGraph in both directions", 
 test("character n-gram fallback tolerates small technical-term spelling differences", async () => {
   await withVault(async root => {
     await mkdir(join(root, "GPU Kernels/FlashAttention"), { recursive: true });
-    const result = await recommend(root, "FlashAttentin kernel", "", "hybrid");
-    assert.equal(result.matches[0]?.path, "GPU Kernels/FlashAttention");
+    for (const strategy of ["ngram", "hybrid"]) {
+      const result = await recommend(root, "FlashAttentin kernel", "", strategy);
+      assert.equal(result.matches[0]?.path, "GPU Kernels/FlashAttention", strategy);
+    }
   });
 });
 
