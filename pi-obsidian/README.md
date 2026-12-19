@@ -1,4 +1,4 @@
-# Pi Obsidian 0.1.0
+# Pi Obsidian 0.2.0
 
 在 Pi 交互终端里，把最近一次回答、当前分支的对话记录或 AI 总结保存到本机 Obsidian 笔记库。支持独立使用，也可以在 [Remote Workspace](../pi-remote-workspace/) 的 SSH 会话里直接保存，无需切换工作区。
 
@@ -11,7 +11,7 @@
 ```bash
 dir="$HOME/.pi/agent/extensions/pi-obsidian"
 curl -fsSL --create-dirs \
-  https://raw.githubusercontent.com/jiweibo/pi-extensions/d58a6abed8ff63d7fa9d4ec2d80c7abe4b2e123f/pi-obsidian/index.ts \
+  https://raw.githubusercontent.com/jiweibo/pi-extensions/c77cd2d4630e88a5d40dd005aaccb962c44fbf00/pi-obsidian/index.ts \
   -o "$dir/index.ts.part" && mv -i "$dir/index.ts.part" "$dir/index.ts"
 ```
 
@@ -28,7 +28,7 @@ curl -fsSL --create-dirs \
 }
 ```
 
-`folder` 默认为 `Pi`，可以设为 `工作/技术笔记` 等相对目录。扩展每次保存时读取配置，自动创建归档子目录。禁止路径回退、隐藏目录和归档目录中的符号链接。
+`folder` 是默认归档位置，省略时使用 `Pi`。不指定目录时，扩展在它下面按工作区归档。使用 `--to` 或 `--auto` 可以直接保存到同一个 Vault 的其他目录，无需修改配置。
 
 ## 使用
 
@@ -49,6 +49,24 @@ curl -fsSL --create-dirs \
 ```
 
 第一个命令会写入 `My Vault/Pi/vllm/GDN 精度分析.md`。本地会话写入 `My Vault/Pi/local/`。成功后 Pi 显示相对于笔记库的路径。若在终端里直接 SSH 登录服务器后才启动 Pi，文件会写到那台服务器。要保存到 Mac，须在 Mac 上启动 Pi，再用 `/ws` 进入远程项目。
+
+## 选择保存目录
+
+在标题之前加 `--to` 或 `--auto`，两者任选其一。都可以和 `--summary` 或 `--log` 一起使用。目录选择只对本次保存生效，工作区仍记录在笔记属性中。
+
+| 示例 | 结果 |
+| --- | --- |
+| `/obsidian --to 技术/vLLM GDN 精度分析` | 直接写入 `技术/vLLM/GDN 精度分析.md` |
+| `/obsidian --log --to "项目/AI Infra" 排查记录` | 直接写入 `项目/AI Infra/排查记录.md` |
+| `/obsidian --to . 今日小结` | 写入 Vault 根目录 |
+| `/obsidian --auto GDN 精度分析` | 根据标题和最近回答推荐目录 |
+| `/obsidian --summary --auto` | 先生成总结，再根据总结推荐目录 |
+
+**指定目录**时，路径从 Vault 根目录开始，不再附加 `Pi` 或工作区名。带空格的目录用引号包裹。扩展会创建不存在的子目录，拒绝绝对路径、`..`、隐藏目录和归档目录中的符号链接。
+
+**推荐目录**时，扩展在本地比较待保存文本与现有目录名、Markdown 文件名。标题和一级标题的关键词权重更高。用 ↑↓ 选择最多五个候选中的一个，按 Enter 确认，按 Esc 取消。也可以选默认位置或输入新目录。没有匹配时只显示后两项。
+
+推荐依据是关键词重合，可能遗漏同义词或不同语言的目录。扩展不读取已有笔记正文，不把扫描到的名称发给模型，也不增加模型调用。仅 `--auto` 扫描目录。单次最多检查 1,000 个目录和 20,000 个条目，正文超过 64,000 个字符时取首尾各 32,000 个字符用于匹配，不影响实际保存的内容。扫描受限时菜单会提示。
 
 ## 启用 AI 总结
 

@@ -18,7 +18,7 @@ python3 pi-obsidian/tests/test_ui.py --mode regular --ssh
 python3 pi-obsidian/tests/test_ui.py --mode fullscreen --ssh
 ```
 
-默认使用最小的格式说明。还可以通过 `--skill /path/to/obsidian-markdown/SKILL.md` 将本机已有的官方文件复制到临时目录进行验证。测试检查模型请求的实际内容、笔记输出位置、原对话及远程工作目录、取消和截断处理。模型固定返回测试文本，无法评价真实模型总结质量。
+默认使用最小的格式说明。还可以通过 `--skill /path/to/obsidian-markdown/SKILL.md` 将本机已有的官方文件复制到临时目录进行验证。测试覆盖默认保存、`--to` 写入带空格的目录、`--auto` 的选择与取消，以及总结被截断的情况。还会检查模型请求、后续对话和 SSH 工作目录，确认归档目录名和其他笔记名没有进入模型请求。模型固定返回测试文本，无法评价真实模型总结质量。
 
 ## 单元测试与类型检查
 
@@ -41,4 +41,4 @@ python3 pi-obsidian/tests/test_ui.py --mode fullscreen --ssh
 )
 ```
 
-覆盖分支过滤、上下文编辑、文件名规范化、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。
+覆盖分支过滤、上下文编辑、目录推荐排序、无匹配时的选择、手动输入、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。
