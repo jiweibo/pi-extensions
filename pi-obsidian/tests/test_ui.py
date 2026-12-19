@@ -116,15 +116,37 @@ export default function(pi) {
             assert "LOCAL_QUESTION" not in log and "LOCAL_ANSWER" not in log
         assert len(SEEN) == 2
 
-        send("/obsidian --summary", "Experiment.md")
-        note = (folder/"Experiment.md").read_text()
+        send('/obsidian --to "AI Infra/Notes" Manual', "Manual.md")
+        manual = (vault/"AI Infra/Notes/Manual.md").read_text()
+        assert "REMOTE_ANSWER" in manual and ('workspace: "' + folder.name + '"') in manual
+        topics = vault/"PrivateSubjects/Serving"
+        topics.mkdir(parents=True)
+        (topics/"GDN_private.md").write_text("PRIVATE_NOTE")
+        send("/obsidian --auto GDN", "选择归档目录")
+        p.expect_exact("PrivateSubjects/Serving")
+        p.send("\x1b")
+        time.sleep(.45)
+        assert not (topics/"GDN.md").exists() and len(SEEN) == 2
+        send("/obsidian --auto GDN", "选择归档目录")
+        p.expect_exact("PrivateSubjects/Serving")
+        p.send("jj\r")  # One recommendation, default folder, then custom input.
+        p.expect_exact("输入相对 Vault 的目录")
+        send("Topics/Another Folder", "GDN.md")
+        assert "REMOTE_ANSWER" in (vault/"Topics/Another Folder/GDN.md").read_text()
+        assert len(SEEN) == 2
+        send("/obsidian --summary --auto", "选择归档目录")
+        p.expect_exact("PrivateSubjects/Serving")
+        p.send("\r")
+        p.expect_exact("Experiment.md")
+        time.sleep(.35)
+        note = (topics/"Experiment.md").read_text()
         assert "> [!summary] SUMMARY_RESULT" in note and "[[GDN]]" in note
         req = SEEN[2]
         assert not req.get("tools")
         payload = str(req["messages"])
         for expected in ["Obsidian Flavored Markdown Skill", "PROJECT_QUESTION", "REMOTE_ANSWER"]:
             assert expected in payload, expected
-        for secret in ["PRIVATE_", str(vault), str(agent), str(remote)] + (["LOCAL_ANSWER"] if args.ssh else []):
+        for secret in ["PRIVATE_", "AI Infra", "PrivateSubjects", "GDN_private", str(vault), str(agent), str(remote)] + (["LOCAL_ANSWER"] if args.ssh else []):
             assert secret not in payload, secret
 
         send("!pwd", str(remote if args.ssh else local))
@@ -132,6 +154,7 @@ export default function(pi) {
         conversation = str(SEEN[3]["messages"])
         assert "PROJECT_QUESTION" in conversation and "REMOTE_ANSWER" in conversation
         assert "SUMMARY_RESULT" not in conversation and "Obsidian Flavored Markdown Skill" not in conversation
+        assert "PrivateSubjects" not in conversation and "AI Infra" not in conversation
         if args.ssh:
             assert "PRIVATE_REMOTE_RULE" in conversation
             assert set(remote.rglob("*.md")) == {remote/"AGENTS.md", remote/"MEMORY.md"}

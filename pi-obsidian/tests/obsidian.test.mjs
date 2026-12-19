@@ -110,6 +110,132 @@ test("log is chronological and scoped to the current branch and workspace", asyn
   assert.equal(f.requests.length,0);
 });
 
+test("--to uses the exact Vault-relative folder and preserves SSH workspace metadata", async () => {
+  const f = fixture(undefined, [remote("vllm")]);
+  await f.run('--to "技术/AI Infra" GDN 分析');
+  await f.run("--log --to '技术/AI Infra/' 记录");
+  await f.run("--to . Root");
+  for (const name of ["技术/AI Infra/GDN 分析", "技术/AI Infra/记录", "Root"]) {
+    const note = read(join(f.vault, name + ".md"));
+    assert.match(note, /workspace: "vllm"/);
+    assert.match(note, /Result/);
+  }
+  assert.equal(f.requests.length, 0);
+  await f.run("--to 专题/GDN --summary 复盘");
+  assert.match(read(join(f.vault,"专题/GDN/复盘.md")), /Summary/);
+  assert.doesNotMatch(JSON.stringify(f.requests), /专题|AI Infra/);
+  assert.ok(!existsSync(join(f.vault, "Pi")));
+  await f.run("Next");
+  assert.ok(existsSync(join(f.vault, "Pi/vllm/Next.md")));
+});
+
+test("--to rejects conflicting flags, bad paths and symlinks", async () => {
+  const f = fixture();
+  const outside = mkdtempSync(join(tmp, "elsewhere-"));
+  symlinkSync(outside, join(f.vault, "link"));
+  for (const args of ["--to", "--to --summary", "--to --auto", "--to A --auto", "--auto --to A",
+    "--to A --to B", "--auto --auto", '--to "unfinished', '--to ""', "--to /tmp", "--to ~/tmp",
+    "--to A/../../B", "--to ..", "--to A//B", "--to .obsidian", "--to bad\\dir", "--to link/notes"]) {
+    await f.run(args);
+    assert.equal(f.notices.at(-1)?.level, "error", args);
+  }
+  assert.deepEqual(readdirSync(outside), []);
+  assert.deepEqual(readdirSync(f.vault), ["link"]);
+  assert.equal(f.requests.length, 0);
+});
+
+test("--auto ranks by title, content and sibling note names, leaving the decision to the user", async () => {
+  const f = fixture([user("private"), reply("CUDA 调度，批量推理")], [remote("demo")]);
+  for (const dir of ["技术/vLLM", "技术/vLLM/精度", "其他/推理", "CUDA", "私密", ".hidden/GDN", "草稿"]) {
+    mkdirSync(join(f.vault, dir), {recursive:true});
+  }
+  writeFileSync(join(f.vault,"技术/vLLM/精度/GDN 复现.md"), "existing");
+  writeFileSync(join(f.vault,"私密/Personal.md"), "GDN 精度 CUDA 推理");
+  writeFileSync(join(f.vault,"草稿/GDN.txt"), "");
+  symlinkSync(join(f.vault, "私密"), join(f.vault, "GDN"));
+  const menus = [];
+  f.ctx.ui.select = async (_, options) => { menus.push(options); return options[0]; };
+  await f.run("--auto gdn 精度分析");
+  assert.equal(menus[0][0], "推荐  技术/vLLM/精度");
+  assert.ok(menus[0].includes("推荐  其他/推理"));
+  assert.ok(menus[0].includes("推荐  CUDA"));
+  assert.doesNotMatch(menus[0].join(" "), /私密|hidden|草稿|GDN/);
+  assert.equal(read(join(f.vault,"技术/vLLM/精度/GDN 复现.md")), "existing");
+  assert.match(read(join(f.vault,"技术/vLLM/精度/gdn 精度分析.md")), /workspace: "demo"/);
+  assert.equal(f.requests.length, 0);
+});
+
+test("--auto with summary keeps the Vault out of the model request and can use a different folder", async () => {
+  const f = fixture();
+  mkdirSync(join(f.vault, "Confidential"));
+  writeFileSync(join(f.vault, "Confidential/Kernel_PRIVATE.md"), "SECRET");
+  let choices;
+  f.ctx.ui.select = async (_, options) => { choices = options; return options.at(-1); };
+  f.ctx.ui.input = async () => "工作/新 专题";
+  await f.run("--summary --auto Review");
+  assert.equal(choices[0], "推荐  Confidential");
+  assert.equal(f.requests.length,1);
+  assert.doesNotMatch(JSON.stringify(f.requests), /Confidential|PRIVATE|SECRET|新 专题/);
+  assert.match(read(join(f.vault, "工作/新 专题/Review.md")), /Kernel/);
+});
+
+test("no match offers the default and manual input, cancellation writes nothing", async () => {
+  const f = fixture();
+  const menus = [];
+  f.ctx.ui.select = async (_, options) => { menus.push(options); return undefined; };
+  await f.run("--log --auto Chat");
+  assert.deepEqual(menus[0], ["默认  Pi/local", "输入其他目录…"]);
+  f.ctx.ui.select = async (_, options) => options.at(-1);
+  f.ctx.ui.input = async () => undefined;
+  await f.run("--auto");
+  f.ctx.ui.input = async () => "../outside";
+  await f.run("--auto");
+  assert.equal(f.notices.at(-1).level, "error");
+  assert.deepEqual(readdirSync(f.vault), []);
+  f.ctx.ui.select = async (_, options) => options[0];
+  await f.run("--auto --log Chat");
+  assert.match(read(join(f.vault, "Pi/local/Chat.md")), /Question/);
+  assert.equal(f.requests.length,0);
+});
+
+test("recheck session and symlink protection between recommendation and save", async () => {
+  const f = fixture();
+  const folder = join(f.vault, "Result"), outside = mkdtempSync(join(tmp, "elsewhere-"));
+  mkdirSync(folder);
+  f.ctx.ui.select = async (_, options) => {
+    rmSync(folder, {recursive:true});
+    symlinkSync(outside, folder);
+    return options[0];
+  };
+  await f.run("--auto Test");
+  assert.equal(f.notices.at(-1).level, "error");
+  assert.deepEqual(readdirSync(outside), []);
+  f.ctx.ui.select = async (_, options) => {
+    f.ctx.sessionManager.getLeafId = () => "changed";
+    return options[0];
+  };
+  await f.run("--auto Test");
+  assert.match(f.notices.at(-1).message, /会话已改变/);
+  assert.deepEqual(readdirSync(f.vault), ["Result"]);
+});
+
+test("large Vault shows the scan limit and keeps the menu short without truncating the note", async () => {
+  const body = "opening " + "x ".repeat(35000) + " concluding";
+  const f = fixture([reply(body)]);
+  for (let i = 0; i < 1001; i++) mkdirSync(join(f.vault, "Concluding-" + i));
+  let prompt, menu;
+  f.ctx.ui.select = async (label, options) => {
+    prompt = label;
+    menu = options;
+    return options[0];
+  };
+  await f.run("--auto Long");
+  assert.match(prompt, /部分目录/);
+  assert.equal(menu.length, 7);
+  const dir = menu[0].slice("推荐  ".length);
+  assert.ok(read(join(f.vault, dir, "Long.md")).includes(body));
+});
+
 test("titles are filenames, including long UTF-8 titles and attempted directory traversal", async () => {
   const f = fixture();
   for (const title of ["../../outside","/tmp/demo: #x [a] | ^bb", "🧠".repeat(120)]) await f.run(title);

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
+import { opendir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse } from "node:path";
 import {
@@ -12,13 +13,28 @@ import {
 
 type Mode = "answer" | "log" | "summary";
 type Turn = { role: "user" | "assistant"; text: string };
-const usage = "/obsidian [--summary|--log] [标题]";
+const usage = '/obsidian [--summary|--log] [--auto|--to "目录"] [标题]';
 
 function options(args: string) {
-  const match = /^(?:(--log|--summary)(?:\s+|$))?(.*)$/u.exec(args.trim());
-  if (!match || match[2].startsWith("--")) throw Error("用法 " + usage);
-  const mode: Mode = match[1] === "--log" ? "log" : match[1] ? "summary" : "answer";
-  return { mode, title: match[2].trim() };
+  let mode: Mode = "answer", auto = false, to: string | undefined;
+  let rest = args.trim();
+  const invalid = () => Error("用法 " + usage);
+  if (/[\r\n]/.test(rest)) throw invalid();
+  while (rest.startsWith("--")) {
+    const flag = rest.split(/\s/, 1)[0];
+    rest = rest.slice(flag.length).trimStart();
+    if ((flag === "--log" || flag === "--summary") && mode === "answer") {
+      mode = flag === "--log" ? "log" : "summary";
+    } else if (flag === "--auto" && !auto && to === undefined) {
+      auto = true;
+    } else if (flag === "--to" && !auto && to === undefined) {
+      const path = /^(?:"([^"]+)"|'([^']+)'|((?!--)[^"'\s]+))(?:\s+|$)/.exec(rest);
+      if (!path) throw invalid();
+      to = path[1] ?? path[2] ?? path[3];
+      rest = rest.slice(path[0].length);
+    } else throw invalid();
+  }
+  return { mode, title: rest, auto, to };
 }
 
 // Work from this branch only, including earlier conversations before compaction.
@@ -54,7 +70,20 @@ function workspace(entries: SessionEntry[]) {
   return name;
 }
 
-function destination(name: string) {
+function validPart(part: string) {
+  return part.trim() !== "" && part !== "~" && !part.startsWith(".") &&
+    !/[\\:\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(part);
+}
+
+function folderParts(folder: unknown) {
+  if (folder === ".") return [];
+  const parts = typeof folder === "string" ? folder.replace(/\/$/, "").split("/") : [];
+  if (!parts.length || !parts.every(validPart))
+    throw Error("请使用笔记库内的相对目录，不能含隐藏目录或路径回退。");
+  return parts;
+}
+
+function destination(name: string, to?: string) {
   const path = join(getAgentDir(), "obsidian.json");
   let config;
   try { config = JSON.parse(readFileSync(path, "utf8")); }
@@ -64,10 +93,73 @@ function destination(name: string) {
     throw Error("vault 必须是本机已有笔记库的绝对路径或 ~/ 路径。");
   const root = realpathSync(vault.startsWith("~/") ? join(homedir(), vault.slice(2)) : vault);
   if (root === parse(root).root || !statSync(root).isDirectory()) throw Error("无效的 Vault 目录。");
-  const parts = typeof folder === "string" ? folder.split("/") : [];
-  if (!parts.length || parts.some(p => !p.trim() || p.startsWith(".") || /[\\:\x00-\x1f\x7f]/.test(p)))
-    throw Error("folder 必须是笔记库内的相对目录，不能含隐藏目录或路径回退。");
-  return { root, parts: [...parts, name] };
+  const parts = to === undefined ? [...folderParts(folder), name] : folderParts(to);
+  return { root, parts, workspace: name };
+}
+
+// Compare names locally. Never open existing notes or include Vault metadata in a model request.
+async function recommend(root: string, title: string, body: string) {
+  const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+  function words(text: string) {
+    const terms = new Set<string>();
+    for (const { segment, isWordLike } of segmenter.segment(text.normalize("NFKC").toLowerCase().replace(/_/g, " "))) {
+      if (isWordLike && segment.length > 1 && !/^\d+$/.test(segment)) terms.add(segment);
+    }
+    return terms;
+  }
+  const focus = words(title + " " + (body.match(/^# (.+)$/m)?.[1] ?? ""));
+  const content = words(body.length > 64000 ? body.slice(0, 32000) + "\n" + body.slice(-32000) : body);
+  function score(name: string) {
+    let points = 0;
+    for (const term of words(name)) points += focus.has(term) ? 4 : content.has(term) ? 1 : 0;
+    return points;
+  }
+
+  // Breadth first, with bounded work for large or synced vaults.
+  const queue = [{ path: "", direct: 0, parent: 0 }];
+  const matches: { path: string; points: number }[] = [];
+  let remaining = 20000, partial = false;
+  for (const folder of queue) {
+    const dir = join(root, folder.path);
+    let nearby = 0;
+    try {
+      if (realpathSync(dir) !== dir) continue;
+      for await (const entry of await opendir(dir)) {
+        if (--remaining < 0) { partial = true; break; }
+        if (!validPart(entry.name)) continue;
+        if (entry.isDirectory()) {
+          if (queue.length >= 1000) { partial = true; continue; }
+          queue.push({ path: join(folder.path, entry.name), direct: score(entry.name), parent: folder.direct });
+        } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+          nearby = Math.max(nearby, score(entry.name.slice(0, -3)));
+        }
+      }
+    } catch (error) {
+      if (!["EACCES", "ENOENT", "ENOTDIR", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      partial = true;
+      continue;
+    }
+    // A matched parent alone should not recommend every child. A large folder gets no size bonus.
+    if (folder.path && (folder.direct || nearby))
+      matches.push({ path: folder.path, points: 2 * folder.direct + folder.parent + nearby });
+    if (remaining < 0) break;
+  }
+  matches.sort((a, b) => b.points - a.points || a.path.localeCompare(b.path));
+  return { matches, partial };
+}
+
+async function chooseFolder(ctx: ExtensionCommandContext, fallback: string, result: Awaited<ReturnType<typeof recommend>>) {
+  const paths = result.matches.map(m => m.path).filter(p => p !== fallback).slice(0, 5);
+  const labels = paths.map(p => "推荐  " + p);
+  labels.push("默认  " + fallback, "输入其他目录…");
+  const prompt = paths.length ? "选择归档目录" : "未匹配到其他目录";
+  const selected = await ctx.ui.select(prompt + (result.partial ? "（仅扫描了部分目录）" : ""), labels);
+  if (selected === undefined) return;
+  const index = labels.indexOf(selected);
+  if (index < 0) return;
+  if (index < paths.length) return paths[index];
+  if (index === paths.length) return fallback;
+  return (await ctx.ui.input("输入相对 Vault 的目录，. 表示根目录"))?.trim();
 }
 
 function noteTitle(title: string, mode: Mode, body: string, created: string) {
@@ -89,7 +181,7 @@ function save(dest: ReturnType<typeof destination>, mode: Mode, title: string, b
   const created = new Date().toISOString();
   const name = noteTitle(title, mode, body, created);
   const header = ["---", "title: " + JSON.stringify(name), "created: " + created,
-    "workspace: " + JSON.stringify(dest.parts.at(-1)), "source: pi", "mode: " + mode, "tags: [pi]", "---", ""];
+    "workspace: " + JSON.stringify(dest.workspace), "source: pi", "mode: " + mode, "tags: [pi]", "---", ""];
   const note = header.join("\n") + "\n" + body + (body.endsWith("\n") ? "" : "\n");
   for (let i = 1; i <= 1000; i++) {
     const file = name + (i === 1 ? "" : " (" + i + ")") + ".md";
@@ -149,16 +241,16 @@ export default function register(pi: ExtensionAPI) {
   pi.on("session_shutdown", () => { closed = true; });
   pi.registerCommand("obsidian", {
     description: "保存最近回答，导出对话或总结当前分支 · " + usage,
-    getArgumentCompletions: prefix => ["--summary", "--log"].filter(v => prefix.startsWith("-") &&
+    getArgumentCompletions: prefix => ["--summary", "--log", "--auto", "--to"].filter(v => prefix.startsWith("-") &&
       v.startsWith(prefix) && v !== prefix).map(value => ({ value, label: value })),
     async handler(args, ctx) {
       if (ctx.mode !== "tui" || busy || !ctx.isIdle() || ctx.hasPendingMessages())
         return ctx.ui.notify("请在 Pi 交互终端空闲时保存。", "warning");
       busy = true;
       try {
-        const { mode, title } = options(args);
+        const { mode, title, auto, to } = options(args);
         const sm = ctx.sessionManager, leaf = sm.getLeafId(), session = sm.getSessionId();
-        const dest = destination(workspace(sm.getEntries()));
+        const dest = destination(workspace(sm.getEntries()), to);
         const turns = dialogue(sm.getBranch());
         if (!turns.length) throw Error("当前分支没有可保存的对话。");
         let body: string | null;
@@ -172,8 +264,19 @@ export default function register(pi: ExtensionAPI) {
           if (closed || body === null) return;
           if (!body) throw Error("总结失败或内容不完整，未保存。请检查模型和上下文长度，或改用 --log。");
         }
-        if (closed || sm.getSessionId() !== session || sm.getLeafId() !== leaf || !ctx.isIdle())
-          return ctx.ui.notify("会话已改变，未保存。", "warning");
+        function checkSession() {
+          if (closed || sm.getSessionId() !== session || sm.getLeafId() !== leaf || !ctx.isIdle() || ctx.hasPendingMessages())
+            throw Error("会话已改变，未保存。");
+        }
+        checkSession();
+        if (auto) {
+          const result = await recommend(dest.root, title, body);
+          checkSession();
+          const choice = await chooseFolder(ctx, dest.parts.join("/"), result);
+          if (!choice) return;
+          checkSession();
+          dest.parts = folderParts(choice);
+        }
         const file = save(dest, mode, title, body);
         ctx.ui.notify("已保存 " + file, "info");
       } catch (error) {
