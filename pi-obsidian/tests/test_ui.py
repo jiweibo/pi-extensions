@@ -88,6 +88,15 @@ export default function(pi) {
             print("OK", result, flush=True)
             time.sleep(.35)
 
+    def confirm_default(command, saved):
+        before = set(vault.rglob("*.md"))
+        send(command, "未匹配到其他目录")
+        assert set(vault.rglob("*.md")) == before
+        p.send("\r")
+        p.expect_exact(saved)
+        time.sleep(.35)
+        assert len(set(vault.rglob("*.md")) - before) == 1
+
     try:
         p.expect_exact("TEST_READY")
         time.sleep(.4)
@@ -95,7 +104,11 @@ export default function(pi) {
         (agent/"obsidian.json").write_text(json.dumps({"vault": str(vault), "folder": "Pi"}))
         send("/obsidian", "当前分支没有可保存")
         send("LOCAL_QUESTION", "LOCAL_ANSWER")
-        send("/obsidian First", "已保存 Pi/local/First.md")
+        send("/obsidian", "未匹配到其他目录")
+        p.send("\x1b")
+        time.sleep(.45)
+        assert not list(vault.iterdir())
+        confirm_default("/obsidian First", "已保存 Pi/local/First.md")
         assert "LOCAL_ANSWER" in (vault/"Pi/local/First.md").read_text()
         send("/obsidian --summary", "obsidian-markdown 并执行")
         assert len(SEEN) == 1
@@ -108,8 +121,8 @@ export default function(pi) {
         folder = vault/"Pi"/("demo" if args.ssh else "local")
         send("PROJECT_QUESTION", "REMOTE_ANSWER")
         send("!echo $(printf PRIVATE)_BASH_RESULT", "PRIVATE_BASH_RESULT")
-        send("/obsidian", "已保存 Pi/")
-        send("/obsidian --log Chat", "Chat.md")
+        confirm_default("/obsidian", "已保存 Pi/")
+        confirm_default("/obsidian --log Chat", "Chat.md")
         log = (folder/"Chat.md").read_text()
         assert "PROJECT_QUESTION" in log and "REMOTE_ANSWER" in log and "PRIVATE_" not in log
         if args.ssh:
@@ -122,11 +135,12 @@ export default function(pi) {
         topics = vault/"PrivateSubjects/Serving"
         topics.mkdir(parents=True)
         (topics/"GDN_private.md").write_text("PRIVATE_NOTE")
-        send("/obsidian --auto GDN", "选择归档目录")
+        before = set(vault.rglob("*.md"))
+        send("/obsidian GDN", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
         p.send("\x1b")
         time.sleep(.45)
-        assert not (topics/"GDN.md").exists() and len(SEEN) == 2
+        assert set(vault.rglob("*.md")) == before and len(SEEN) == 2
         send("/obsidian --auto GDN", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
         p.send("jj\r")  # One recommendation, default folder, then custom input.
@@ -134,8 +148,9 @@ export default function(pi) {
         send("Topics/Another Folder", "GDN.md")
         assert "REMOTE_ANSWER" in (vault/"Topics/Another Folder/GDN.md").read_text()
         assert len(SEEN) == 2
-        send("/obsidian --summary --auto", "选择归档目录")
+        send("/obsidian --summary", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
+        assert not list(vault.rglob("Experiment.md"))
         p.send("\r")
         p.expect_exact("Experiment.md")
         time.sleep(.35)

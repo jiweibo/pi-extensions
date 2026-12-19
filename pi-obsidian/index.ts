@@ -13,10 +13,10 @@ import {
 
 type Mode = "answer" | "log" | "summary";
 type Turn = { role: "user" | "assistant"; text: string };
-const usage = '/obsidian [--summary|--log] [--auto|--to "目录"] [标题]';
+const usage = '/obsidian [--summary|--log] [--to "目录"] [标题]';
 
 function options(args: string) {
-  let mode: Mode = "answer", auto = false, to: string | undefined;
+  let mode: Mode = "answer", explicitAuto = false, to: string | undefined;
   let rest = args.trim();
   const invalid = () => Error("用法 " + usage);
   if (/[\r\n]/.test(rest)) throw invalid();
@@ -25,16 +25,16 @@ function options(args: string) {
     rest = rest.slice(flag.length).trimStart();
     if ((flag === "--log" || flag === "--summary") && mode === "answer") {
       mode = flag === "--log" ? "log" : "summary";
-    } else if (flag === "--auto" && !auto && to === undefined) {
-      auto = true;
-    } else if (flag === "--to" && !auto && to === undefined) {
+    } else if (flag === "--auto" && !explicitAuto && to === undefined) {
+      explicitAuto = true;
+    } else if (flag === "--to" && !explicitAuto && to === undefined) {
       const path = /^(?:"([^"]+)"|'([^']+)'|((?!--)[^"'\s]+))(?:\s+|$)/.exec(rest);
       if (!path) throw invalid();
       to = path[1] ?? path[2] ?? path[3];
       rest = rest.slice(path[0].length);
     } else throw invalid();
   }
-  return { mode, title: rest, auto, to };
+  return { mode, title: rest, to };
 }
 
 // Work from this branch only, including earlier conversations before compaction.
@@ -152,7 +152,7 @@ async function chooseFolder(ctx: ExtensionCommandContext, fallback: string, resu
   const paths = result.matches.map(m => m.path).filter(p => p !== fallback).slice(0, 5);
   const labels = paths.map(p => "推荐  " + p);
   labels.push("默认  " + fallback, "输入其他目录…");
-  const prompt = paths.length ? "选择归档目录" : "未匹配到其他目录";
+  const prompt = paths.length ? "选择归档目录" : "选择归档目录（未匹配到其他目录）";
   const selected = await ctx.ui.select(prompt + (result.partial ? "（仅扫描了部分目录）" : ""), labels);
   if (selected === undefined) return;
   const index = labels.indexOf(selected);
@@ -240,15 +240,15 @@ export default function register(pi: ExtensionAPI) {
   let busy = false, closed = false;
   pi.on("session_shutdown", () => { closed = true; });
   pi.registerCommand("obsidian", {
-    description: "保存最近回答，导出对话或总结当前分支 · " + usage,
-    getArgumentCompletions: prefix => ["--summary", "--log", "--auto", "--to"].filter(v => prefix.startsWith("-") &&
+    description: "选择目录保存回答、对话或总结 · " + usage,
+    getArgumentCompletions: prefix => ["--summary", "--log", "--to"].filter(v => prefix.startsWith("-") &&
       v.startsWith(prefix) && v !== prefix).map(value => ({ value, label: value })),
     async handler(args, ctx) {
       if (ctx.mode !== "tui" || busy || !ctx.isIdle() || ctx.hasPendingMessages())
         return ctx.ui.notify("请在 Pi 交互终端空闲时保存。", "warning");
       busy = true;
       try {
-        const { mode, title, auto, to } = options(args);
+        const { mode, title, to } = options(args);
         const sm = ctx.sessionManager, leaf = sm.getLeafId(), session = sm.getSessionId();
         const dest = destination(workspace(sm.getEntries()), to);
         const turns = dialogue(sm.getBranch());
@@ -269,7 +269,7 @@ export default function register(pi: ExtensionAPI) {
             throw Error("会话已改变，未保存。");
         }
         checkSession();
-        if (auto) {
+        if (to === undefined) {
           const result = await recommend(dest.root, title, body);
           checkSession();
           const choice = await chooseFolder(ctx, dest.parts.join("/"), result);

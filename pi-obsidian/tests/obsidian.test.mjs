@@ -28,7 +28,7 @@ const read = file => readFileSync(file, "utf8");
 function fixture(branch = [user("Question"), reply("Result")], markers = []) {
   const vault = mkdtempSync(join(tmp, "Vault with spaces "));
   writeFileSync(config, JSON.stringify({ vault }));
-  const notices = [], requests = [], events = {};
+  const notices = [], requests = [], menus = [], events = {};
   const skill = { name: "skill:obsidian-markdown", source: "skill", sourceInfo: { path: guide, scope: "user" } };
   let command;
   register({
@@ -51,6 +51,10 @@ function fixture(branch = [user("Question"), reply("Result")], markers = []) {
     },
     ui: {
       notify: (message, level) => notices.push({message, level}),
+      select: async (_, choices) => {
+        menus.push(choices);
+        return choices.find(choice => choice.startsWith("默认  "));
+      },
       custom: build => new Promise(resolve => {
         const loader = build({requestRender(){}}, {fg:(_,value)=>value}, {}, value => {
           loader.dispose();
@@ -59,7 +63,7 @@ function fixture(branch = [user("Question"), reply("Result")], markers = []) {
       }),
     },
   };
-  return { vault, ctx, notices, requests, skill, events, run: (args="") => command.handler(args,ctx) };
+  return { vault, ctx, notices, requests, menus, skill, events, run: (args="") => command.handler(args,ctx) };
 }
 
 test("dialogue keeps visible text only, not tools, reasoning, images or unsuccessful output", () => {
@@ -110,7 +114,37 @@ test("log is chronological and scoped to the current branch and workspace", asyn
   assert.equal(f.requests.length,0);
 });
 
-test("--to uses the exact Vault-relative folder and preserves SSH workspace metadata", async () => {
+test("answer, log and summary wait for confirmation even with a match or an empty Vault", async () => {
+  for (const command of ["", "--log", "--summary"]) {
+    const f = fixture();
+    const menus = [];
+    f.ctx.ui.select = async (_, options) => { menus.push(options); return undefined; };
+    await f.run(command);
+    assert.deepEqual(menus[0], ["默认  Pi/local", "输入其他目录…"], command);
+    assert.deepEqual(readdirSync(f.vault), []);
+    const match = command === "--summary" ? "Kernel" : "Result";
+    mkdirSync(join(f.vault, match));
+    await f.run(command);
+    assert.equal(menus[1][0], "推荐  " + match);
+    assert.deepEqual(readdirSync(f.vault), [match]);
+    assert.deepEqual(readdirSync(join(f.vault, match)), []);
+    assert.equal(f.notices.length, 0);
+    assert.equal(f.requests.length, command === "--summary" ? 2 : 0);
+  }
+});
+
+test("explicit --auto opens the same picker as the default", async () => {
+  const f = fixture();
+  mkdirSync(join(f.vault, "Result"));
+  const menus = [];
+  f.ctx.ui.select = async (_, options) => { menus.push(options); return undefined; };
+  await f.run();
+  await f.run("--auto");
+  assert.equal(menus.length, 2);
+  assert.deepEqual(menus[0], menus[1]);
+});
+
+test("--to alone bypasses the picker in all modes and preserves SSH workspace metadata", async () => {
   const f = fixture(undefined, [remote("vllm")]);
   await f.run('--to "技术/AI Infra" GDN 分析');
   await f.run("--log --to '技术/AI Infra/' 记录");
@@ -125,7 +159,9 @@ test("--to uses the exact Vault-relative folder and preserves SSH workspace meta
   assert.match(read(join(f.vault,"专题/GDN/复盘.md")), /Summary/);
   assert.doesNotMatch(JSON.stringify(f.requests), /专题|AI Infra/);
   assert.ok(!existsSync(join(f.vault, "Pi")));
+  assert.equal(f.menus.length, 0);
   await f.run("Next");
+  assert.equal(f.menus.length, 1);
   assert.ok(existsSync(join(f.vault, "Pi/vllm/Next.md")));
 });
 
@@ -144,7 +180,7 @@ test("--to rejects conflicting flags, bad paths and symlinks", async () => {
   assert.equal(f.requests.length, 0);
 });
 
-test("--auto ranks by title, content and sibling note names, leaving the decision to the user", async () => {
+test("default picker ranks by title, content and sibling note names, leaving the decision to the user", async () => {
   const f = fixture([user("private"), reply("CUDA 调度，批量推理")], [remote("demo")]);
   for (const dir of ["技术/vLLM", "技术/vLLM/精度", "其他/推理", "CUDA", "私密", ".hidden/GDN", "草稿"]) {
     mkdirSync(join(f.vault, dir), {recursive:true});
@@ -155,7 +191,7 @@ test("--auto ranks by title, content and sibling note names, leaving the decisio
   symlinkSync(join(f.vault, "私密"), join(f.vault, "GDN"));
   const menus = [];
   f.ctx.ui.select = async (_, options) => { menus.push(options); return options[0]; };
-  await f.run("--auto gdn 精度分析");
+  await f.run("gdn 精度分析");
   assert.equal(menus[0][0], "推荐  技术/vLLM/精度");
   assert.ok(menus[0].includes("推荐  其他/推理"));
   assert.ok(menus[0].includes("推荐  CUDA"));
@@ -165,14 +201,14 @@ test("--auto ranks by title, content and sibling note names, leaving the decisio
   assert.equal(f.requests.length, 0);
 });
 
-test("--auto with summary keeps the Vault out of the model request and can use a different folder", async () => {
+test("summary recommendations keep the Vault out of the model request and allow a different folder", async () => {
   const f = fixture();
   mkdirSync(join(f.vault, "Confidential"));
   writeFileSync(join(f.vault, "Confidential/Kernel_PRIVATE.md"), "SECRET");
   let choices;
   f.ctx.ui.select = async (_, options) => { choices = options; return options.at(-1); };
   f.ctx.ui.input = async () => "工作/新 专题";
-  await f.run("--summary --auto Review");
+  await f.run("--summary Review");
   assert.equal(choices[0], "推荐  Confidential");
   assert.equal(f.requests.length,1);
   assert.doesNotMatch(JSON.stringify(f.requests), /Confidential|PRIVATE|SECRET|新 专题/);
@@ -183,7 +219,7 @@ test("no match offers the default and manual input, cancellation writes nothing"
   const f = fixture();
   const menus = [];
   f.ctx.ui.select = async (_, options) => { menus.push(options); return undefined; };
-  await f.run("--log --auto Chat");
+  await f.run("--log Chat");
   assert.deepEqual(menus[0], ["默认  Pi/local", "输入其他目录…"]);
   f.ctx.ui.select = async (_, options) => options.at(-1);
   f.ctx.ui.input = async () => undefined;
@@ -193,7 +229,7 @@ test("no match offers the default and manual input, cancellation writes nothing"
   assert.equal(f.notices.at(-1).level, "error");
   assert.deepEqual(readdirSync(f.vault), []);
   f.ctx.ui.select = async (_, options) => options[0];
-  await f.run("--auto --log Chat");
+  await f.run("--log Chat");
   assert.match(read(join(f.vault, "Pi/local/Chat.md")), /Question/);
   assert.equal(f.requests.length,0);
 });
