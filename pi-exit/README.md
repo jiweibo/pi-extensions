@@ -4,9 +4,16 @@
 
 ## 安装
 
-[用 curl 直接安装](../README.md#exit)，无需克隆仓库。
+用 curl 直接安装，已有 `index.ts` 时会询问是否覆盖。
 
-在仓库根目录执行以下命令。
+```bash
+dir="$HOME/.pi/agent/extensions/pi-exit"
+curl -fsSL --create-dirs \
+  https://raw.githubusercontent.com/jiweibo/pi-extensions/6b67356b11930e3fa72d395aaa8abb6926cabd8a/pi-exit/index.ts \
+  -o "$dir/index.ts.part" && mv -i "$dir/index.ts.part" "$dir/index.ts"
+```
+
+已有源码时，也可以在仓库根目录执行以下命令。
 
 ```bash
 sh install.sh pi-exit

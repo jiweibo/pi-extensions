@@ -4,21 +4,24 @@
 
 ## 安装
 
-[用 curl 直接安装](../README.md#recall)，无需克隆仓库。
-
-已在 Node.js 24 和 Pi 1.10.0 上验证。准备好 Pi 后，在仓库根目录运行以下命令即可临时加载。
+用 curl 直接安装，已有 `index.ts` 时会询问是否覆盖。
 
 ```bash
-pi --no-extensions -e ./pi-recall/index.ts
+dir="$HOME/.pi/agent/extensions/pi-recall"
+curl -fsSL --create-dirs \
+  https://raw.githubusercontent.com/jiweibo/pi-extensions/6b67356b11930e3fa72d395aaa8abb6926cabd8a/pi-recall/index.ts \
+  -o "$dir/index.ts.part" && mv -i "$dir/index.ts.part" "$dir/index.ts"
 ```
 
-在仓库根目录执行以下命令，安装到 `~/.pi/agent/extensions/pi-recall/index.ts`。
+已有源码时，也可以在仓库根目录执行以下命令。
 
 ```bash
 sh install.sh pi-recall
 ```
 
 重启 Pi 或执行 `/reload`。卸载时移走对应的入口文件并重新加载。请只保留一份 Recall，避免同名命令重复注册。与 [Remote Workspace](../pi-remote-workspace/) 一起使用时，Recall 只回看当前工作区的当前会话分支。
+
+临时试用可以在仓库根目录执行 `pi --no-extensions -e ./pi-recall/index.ts`。
 
 ## 使用
 
@@ -34,7 +37,7 @@ sh install.sh pi-recall
 
 ## 运行交互测试
 
-在安装了 Pi 的 macOS 或 Linux 环境中，从仓库根目录运行。需要 Python 3 和 pexpect。测试会创建临时用户目录与合成会话，不请求模型。
+已在 Node.js 24 和 Pi 1.10.0 上验证。在安装了 Pi 的 macOS 或 Linux 环境中，从仓库根目录运行。需要 Python 3 和 pexpect。测试会创建临时用户目录与合成会话，不请求模型。
 
 ```bash
 python3 -m venv .venv

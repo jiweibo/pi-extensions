@@ -6,13 +6,31 @@
 
 本机需要 Pi 和 OpenSSH。服务器需要 Python 3 和 Bash，无需安装 Pi 或常驻服务。扩展在 Pi 1.10.0 上测试。
 
-[用 curl 直接安装](../README.md#remote-workspace)，或在已克隆的仓库根目录执行以下命令。
+用 curl 直接安装。三个文件全部下载成功后才会安装。若目标目录已存在，命令会停止，请先查看[更新说明](#更新和卸载)。
+
+```bash
+(
+  set -eu
+  ref=5df14fa5f1ab0c2d5169d5fac8a5e2c3cf744d76
+  dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
+  mkdir -p "$HOME/.pi/agent/extensions"
+  tmp=$(mktemp -d "$HOME/.pi/agent/.remote.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  for file in index.ts transport.ts worker.py; do
+    curl -fsSL "https://raw.githubusercontent.com/jiweibo/pi-extensions/$ref/pi-remote-workspace/$file" -o "$tmp/$file"
+  done
+  mv "$tmp" "$dir"
+)
+```
+
+已有源码时，也可以在仓库根目录执行以下命令。
 
 ```bash
 sh install.sh pi-remote-workspace
 ```
 
-脚本将 `index.ts`、`transport.ts`、`worker.py` 放入 `~/.pi/agent/extensions/pi-remote-workspace/`。无需修改 PATH 或安装 npm 依赖。运行中的 Pi 可执行 `/reload`。
+两种方式都会将 `index.ts`、`transport.ts`、`worker.py` 放入 `~/.pi/agent/extensions/pi-remote-workspace/`。无需修改 PATH 或安装 npm 依赖。运行中的 Pi 可执行 `/reload`。
 
 ## 配置
 
