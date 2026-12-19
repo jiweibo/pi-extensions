@@ -4,11 +4,11 @@
 | --- | --- | --- |
 | [Exit](./pi-exit/) | 正常退出 Pi，保留原生 `/quit` | `/exit` |
 | [Recall](./pi-recall/) | 搜索和翻阅当前会话分支里的消息与工具结果 | `/recall` |
-| [Remote Workspace](./pi-remote-workspace/) | 通过 SSH 操作远端项目、管理任务和会话上下文 | `piw`、`/ws`、`/ctx`、`/exit` |
+| [Remote Workspace](./pi-remote-workspace/) | 通过 SSH 操作远端项目，切换工作区并恢复各自的会话 | `piw`、`/ws`、`/exit` |
 
 ## 用 curl 按需安装
 
-macOS 和 Linux 可直接复制所需扩展的命令，无需 Git 或 npm install。以下命令固定到 [已验证的源码版本 6b67356](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a)，可先查看代码再安装。
+macOS 和 Linux 可直接复制所需扩展的命令，无需 Git 或 npm install。以下命令固定到已验证的提交。可先查看 [Exit 和 Recall 源码](https://github.com/jiweibo/pi-extensions/tree/6b67356b11930e3fa72d395aaa8abb6926cabd8a) 和 [Remote Workspace 0.3.0 源码](https://github.com/jiweibo/pi-extensions/tree/286aed55fc75e3f9909ca6eed2ce9c75cfb99bba/pi-remote-workspace) 再安装。
 
 ### Exit
 
@@ -38,12 +38,12 @@ curl -fsSL --create-dirs \
 
 ### Remote Workspace
 
-`piw` 需要启动器、多个 TypeScript 模块和远端 Python 程序。下面的命令下载一个固定版本的仓库归档，只解压远程工作区目录并运行其[安装脚本](https://github.com/jiweibo/pi-extensions/blob/6b67356b11930e3fa72d395aaa8abb6926cabd8a/pi-remote-workspace/install.sh)。不会将远程工具放入全局扩展目录。
+0.3.0 专注于远端文件、命令和工作区切换。运行 `piw` 后用 `/ws` 选择项目，切回时继续该项目的对话。下面的命令只解压远程工作区目录并运行其[安装脚本](https://github.com/jiweibo/pi-extensions/blob/286aed55fc75e3f9909ca6eed2ce9c75cfb99bba/pi-remote-workspace/install.sh)。不会将远程工具放入全局扩展目录。
 
 ```bash
 (
   set -e
-  ref=6b67356b11930e3fa72d395aaa8abb6926cabd8a
+  ref=286aed55fc75e3f9909ca6eed2ce9c75cfb99bba
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   curl -fsSL "https://codeload.github.com/jiweibo/pi-extensions/tar.gz/$ref" -o "$tmp/repo.tar.gz"
@@ -52,7 +52,7 @@ curl -fsSL --create-dirs \
 )
 ```
 
-安装后执行 `export PATH="$HOME/.local/bin:$PATH"` 和 `piw --list`。首次连接前，请按 [Remote Workspace 配置说明](./pi-remote-workspace/README.md) 修改 `~/.config/pi-remote/workspaces.json`。更新时重新运行安装命令并重启 `piw`，已有配置会保留。
+安装后执行 `export PATH="$HOME/.local/bin:$PATH"` 和 `piw --list`。首次连接前，请按 [Remote Workspace 配置说明](./pi-remote-workspace/README.md) 修改 `~/.config/pi-remote/workspaces.json`。升级前退出 `piw`，重新安装后原配置和会话目录保持不变。旧版后台进程请登录服务器管理。
 
 ## 从 Git 仓库安装
 
