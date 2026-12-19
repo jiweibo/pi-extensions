@@ -4,19 +4,19 @@ set -eu
 umask 077
 cd "$(dirname "$0")"
 dest="${HOME:?HOME is not set}/.pi/agent/extensions"
-if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace; fi
+if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace pi-obsidian; fi
 
 files() {
     case "$1" in
         pi-remote-workspace) echo "transport.ts worker.py index.ts" ;;
-        pi-exit|pi-recall) echo "index.ts" ;;
+        pi-exit|pi-recall|pi-obsidian) echo "index.ts" ;;
     esac
 }
 
 for name do
     case "$name" in
-        pi-exit|pi-recall|pi-remote-workspace) ;;
-        *) echo "Usage: sh install.sh [pi-exit] [pi-recall] [pi-remote-workspace]" >&2; exit 1 ;;
+        pi-exit|pi-recall|pi-remote-workspace|pi-obsidian) ;;
+        *) echo "Usage: sh install.sh [pi-exit] [pi-recall] [pi-remote-workspace] [pi-obsidian]" >&2; exit 1 ;;
     esac
     dir="$dest/$name"
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then

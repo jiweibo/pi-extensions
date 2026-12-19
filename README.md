@@ -7,6 +7,7 @@
 | [pi-exit](./pi-exit/) | 正常退出 Pi | `/exit` |
 | [pi-recall](./pi-recall/) | 搜索当前会话的消息和工具结果 | `/recall` |
 | [pi-remote-workspace](./pi-remote-workspace/) | 通过 SSH 开发，切换工作区或新建会话 | `/ws`、`/ws --new` |
+| [pi-obsidian](./pi-obsidian/) | 将回答、会话总结和对话记录保存到本地 Obsidian | `/obsidian` |
 
 ## 从仓库安装
 
@@ -18,4 +19,4 @@ sh install.sh
 
 默认安装全部扩展到 `~/.pi/agent/extensions/`。如需单独安装，将最后一行改为 `sh install.sh 扩展名`，例如 `sh install.sh pi-remote-workspace`。
 
-安装后启动 `pi` 或执行 `/reload`。远程开发前请先[配置工作区](./pi-remote-workspace/README.md#配置)。
+安装后启动 `pi` 或执行 `/reload`。远程开发前请先[配置工作区](./pi-remote-workspace/README.md#配置)，保存笔记前请先[指定本地笔记库](./pi-obsidian/README.md#配置)。

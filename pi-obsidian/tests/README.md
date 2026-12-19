@@ -1,0 +1,44 @@
+# Pi Obsidian 测试
+
+以下命令均从仓库根目录执行。测试使用临时 HOME、临时 Vault 和模拟模型，不用个人 API Key 或真实笔记。
+
+## 交互与 SSH
+
+使用 Pi 1.10.0、Python 3 和 pexpect。普通模式和全屏模式都可在本地运行。
+
+```bash
+python3 pi-obsidian/tests/test_ui.py --mode regular
+python3 pi-obsidian/tests/test_ui.py --mode fullscreen
+```
+
+在允许启动临时 sshd 的非 root Linux 环境中，加 `--ssh` 验证远程开发。测试复用仓库中的回环 SSH 夹具，使用临时密钥和仅监听 127.0.0.1 的服务。需要 OpenSSH 客户端、sshd 和 ssh-keygen。
+
+```bash
+python3 pi-obsidian/tests/test_ui.py --mode regular --ssh
+python3 pi-obsidian/tests/test_ui.py --mode fullscreen --ssh
+```
+
+默认使用最小的格式说明。还可以通过 `--skill /path/to/obsidian-markdown/SKILL.md` 将本机已有的官方文件复制到临时目录进行验证。测试检查模型请求的实际内容、笔记输出位置、原对话及远程工作目录、取消和截断处理。模型固定返回测试文本，无法评价真实模型总结质量。
+
+## 单元测试与类型检查
+
+使用 Node.js 24。在临时目录安装测试依赖，测试完成后自动清理。
+
+```bash
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir "$tmp/tests"
+  cp pi-obsidian/index.ts "$tmp/"
+  cp pi-obsidian/tests/obsidian.test.mjs "$tmp/tests/"
+  cd "$tmp"
+  echo '{"type":"module","private":true}' > package.json
+  npm install --ignore-scripts --no-audit --no-fund --no-save \
+    @earendil-works/pi-coding-agent@1.10.0 typescript@5.9.3 @types/node@24.10.1
+  node_modules/.bin/tsc --noEmit --module NodeNext --target ES2023 --strict --skipLibCheck index.ts
+  node --test tests/obsidian.test.mjs
+)
+```
+
+覆盖分支过滤、上下文编辑、文件名规范化、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。

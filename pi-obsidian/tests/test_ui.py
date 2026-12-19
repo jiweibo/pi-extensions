@@ -1,0 +1,177 @@
+"""Real Pi + temporary Vault + simulated model. Optional isolated loopback SSH."""
+import argparse
+import contextlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import pexpect
+
+ROOT = Path(__file__).resolve().parents[2]
+GUIDE = "---\nname: obsidian-markdown\ndescription: Offline test\n---\n# Obsidian Flavored Markdown Skill\nTEST_GUIDE"
+REPLIES = ["LOCAL_ANSWER", "REMOTE_ANSWER", "# Experiment\n\n> [!summary] SUMMARY_RESULT\n\n[[GDN]]",
+           "CONTEXT_INTACT", "IGNORE_CANCELLED", "IGNORE_TRUNCATED"]
+SEEN = []
+PAUSE = threading.Event()
+RELEASE = threading.Event()
+
+
+class Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        SEEN.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        i = len(SEEN) - 1
+        if i == 4:
+            PAUSE.set()
+            RELEASE.wait(10)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta, reason in [({"role": "assistant", "content": REPLIES[i]}, None),
+                                  ({}, "length" if i == 5 else "stop")]:
+                record = {"id": "test" + str(i), "object": "chat.completion.chunk", "created": int(time.time()),
+                          "model": "test", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+                self.wfile.write(b"data: " + json.dumps(record).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The cancelled summary closes the connection.
+
+
+def run(d, port, args):
+    home, local, remote, vault = d/"home", d/"local", d/"remote", d/"My Vault"
+    agent = home/".pi/agent"
+    for folder in [home, local, remote, vault, d/"remote-home", d/"bin"]:
+        folder.mkdir()
+    env = dict(HOME=str(home), TERM="xterm-256color", LANG="C.UTF-8", PI_OFFLINE="1",
+               PATH=os.pathsep.join([str(d/"bin"), os.environ["PATH"]]), NO_PROXY="127.0.0.1")
+    names = [] if args.ssh else ["pi-obsidian"]
+    for _ in range(2):
+        subprocess.run(["sh", "install.sh", *names], cwd=ROOT, env=env, check=True, capture_output=True)
+    assert (agent/"extensions/pi-obsidian/index.ts").read_bytes() == (ROOT/"pi-obsidian/index.ts").read_bytes()
+    if args.ssh:
+        ssh = d/"bin/ssh"
+        ssh.write_text("#!/bin/sh\nexec " + shlex.quote(shutil.which("ssh")) +
+                       " -F " + shlex.quote(str(d/"config")) + ' "$@"\n')
+        ssh.chmod(0o700)
+        (remote/"AGENTS.md").write_text("PRIVATE_REMOTE_RULE")
+        (remote/"MEMORY.md").write_text("PRIVATE_REMOTE_MEMORY")
+        (agent/"workspaces.json").write_text(json.dumps({"demo": {"host": "loopA", "root": str(remote)}}))
+    (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
+        "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions",
+        "apiKey": "test-only", "models": [{"id": "test"}]}}}))
+    (agent/"extensions/observer.ts").write_text("""
+export default function(pi) {
+  pi.on("session_start", (_, ctx) => ctx.ui.setStatus("observer", "TEST_READY"));
+}
+""")
+    p = pexpect.spawn("pi", ["--offline", "--model", "mock/test", "--tui-mode", args.mode],
+                      env=env, cwd=str(local), encoding="utf-8", codec_errors="replace",
+                      timeout=18, dimensions=(36, 152))
+
+    def send(text, result=None):
+        p.send(text)
+        time.sleep(.2)
+        p.send("\r")
+        if result:
+            p.expect_exact(result)
+            print("OK", result, flush=True)
+            time.sleep(.35)
+
+    try:
+        p.expect_exact("TEST_READY")
+        time.sleep(.4)
+        send("/obsidian", "obsidian.json")
+        (agent/"obsidian.json").write_text(json.dumps({"vault": str(vault), "folder": "Pi"}))
+        send("/obsidian", "当前分支没有可保存")
+        send("LOCAL_QUESTION", "LOCAL_ANSWER")
+        send("/obsidian First", "已保存 Pi/local/First.md")
+        assert "LOCAL_ANSWER" in (vault/"Pi/local/First.md").read_text()
+        send("/obsidian --summary", "obsidian-markdown 并执行")
+        assert len(SEEN) == 1
+        guide = agent/"skills/obsidian-markdown/SKILL.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text(args.skill.read_text() if args.skill else GUIDE)
+        send("/reload", "Reloaded keybindings")
+        if args.ssh:
+            send("/ws demo", "SSH demo · loopA")
+        folder = vault/"Pi"/("demo" if args.ssh else "local")
+        send("PROJECT_QUESTION", "REMOTE_ANSWER")
+        send("!echo $(printf PRIVATE)_BASH_RESULT", "PRIVATE_BASH_RESULT")
+        send("/obsidian", "已保存 Pi/")
+        send("/obsidian --log Chat", "Chat.md")
+        log = (folder/"Chat.md").read_text()
+        assert "PROJECT_QUESTION" in log and "REMOTE_ANSWER" in log and "PRIVATE_" not in log
+        if args.ssh:
+            assert "LOCAL_QUESTION" not in log and "LOCAL_ANSWER" not in log
+        assert len(SEEN) == 2
+
+        send("/obsidian --summary", "Experiment.md")
+        note = (folder/"Experiment.md").read_text()
+        assert "> [!summary] SUMMARY_RESULT" in note and "[[GDN]]" in note
+        req = SEEN[2]
+        assert not req.get("tools")
+        payload = str(req["messages"])
+        for expected in ["Obsidian Flavored Markdown Skill", "PROJECT_QUESTION", "REMOTE_ANSWER"]:
+            assert expected in payload, expected
+        for secret in ["PRIVATE_", str(vault), str(agent), str(remote)] + (["LOCAL_ANSWER"] if args.ssh else []):
+            assert secret not in payload, secret
+
+        send("!pwd", str(remote if args.ssh else local))
+        send("continue developing", "CONTEXT_INTACT")
+        conversation = str(SEEN[3]["messages"])
+        assert "PROJECT_QUESTION" in conversation and "REMOTE_ANSWER" in conversation
+        assert "SUMMARY_RESULT" not in conversation and "Obsidian Flavored Markdown Skill" not in conversation
+        if args.ssh:
+            assert "PRIVATE_REMOTE_RULE" in conversation
+            assert set(remote.rglob("*.md")) == {remote/"AGENTS.md", remote/"MEMORY.md"}
+        assert not list(local.rglob("*.md"))
+        before = set(vault.rglob("*.md"))
+        send("/obsidian --summary Cancel")
+        assert PAUSE.wait(6)
+        p.send("\x1b")
+        time.sleep(.45)
+        RELEASE.set()
+        time.sleep(.4)
+        send("/obsidian --summary Cut", "总结失败或内容不完整")
+        assert set(vault.rglob("*.md")) == before and len(SEEN) == 6
+        send("/quit")
+        p.expect(pexpect.EOF)
+        print("PASS", args.mode, "SSH" if args.ssh else "local", "no context changes, cancellation, truncation")
+    except Exception:
+        print("Last Pi output", repr(p.before[-1400:]), flush=True)
+        raise
+    finally:
+        RELEASE.set()
+        p.close(force=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["regular", "fullscreen"], default="regular")
+    parser.add_argument("--ssh", action="store_true")
+    parser.add_argument("--skill", type=Path, help="Local copy of the official obsidian-markdown SKILL.md for the mock")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
+        if args.ssh:
+            if sys.platform != "linux" or os.geteuid() == 0:
+                sys.exit("SSH tests require non-root Linux")
+            sys.path.insert(0, str(ROOT/"pi-remote-workspace/tests"))
+            from loopback import sshd
+            stack.enter_context(sshd(Path(tmp)))
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                run(Path(tmp), server.server_port, args)
+            finally:
+                server.shutdown()
