@@ -9,7 +9,8 @@ if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace pi-obsidian
 files() {
     case "$1" in
         pi-remote-workspace) echo "transport.ts worker.py index.ts" ;;
-        pi-exit|pi-recall|pi-obsidian) echo "index.ts" ;;
+        pi-exit|pi-recall) echo "index.ts" ;;
+        pi-obsidian) echo "index.ts recommendation.mjs recommendation.d.mts" ;;
     esac
 }
 

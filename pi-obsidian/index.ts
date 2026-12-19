@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { opendir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse } from "node:path";
+import { recommend } from "./recommendation.mjs";
 import {
   BorderedLoader, getAgentDir, parseFrontmatter, parseSkillBlock,
   type ExtensionAPI, type ExtensionCommandContext, type SessionEntry,
@@ -95,57 +95,6 @@ function destination(name: string, to?: string) {
   if (root === parse(root).root || !statSync(root).isDirectory()) throw Error("无效的 Vault 目录。");
   const parts = to === undefined ? [...folderParts(folder), name] : folderParts(to);
   return { root, parts, workspace: name };
-}
-
-// Compare names locally. Never open existing notes or include Vault metadata in a model request.
-async function recommend(root: string, title: string, body: string) {
-  const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
-  function words(text: string) {
-    const terms = new Set<string>();
-    for (const { segment, isWordLike } of segmenter.segment(text.normalize("NFKC").toLowerCase().replace(/_/g, " "))) {
-      if (isWordLike && segment.length > 1 && !/^\d+$/.test(segment)) terms.add(segment);
-    }
-    return terms;
-  }
-  const focus = words(title + " " + (body.match(/^# (.+)$/m)?.[1] ?? ""));
-  const content = words(body.length > 64000 ? body.slice(0, 32000) + "\n" + body.slice(-32000) : body);
-  function score(name: string) {
-    let points = 0;
-    for (const term of words(name)) points += focus.has(term) ? 4 : content.has(term) ? 1 : 0;
-    return points;
-  }
-
-  // Breadth first, with bounded work for large or synced vaults.
-  const queue = [{ path: "", direct: 0, parent: 0 }];
-  const matches: { path: string; points: number }[] = [];
-  let remaining = 20000, partial = false;
-  for (const folder of queue) {
-    const dir = join(root, folder.path);
-    let nearby = 0;
-    try {
-      if (realpathSync(dir) !== dir) continue;
-      for await (const entry of await opendir(dir)) {
-        if (--remaining < 0) { partial = true; break; }
-        if (!validPart(entry.name)) continue;
-        if (entry.isDirectory()) {
-          if (queue.length >= 1000) { partial = true; continue; }
-          queue.push({ path: join(folder.path, entry.name), direct: score(entry.name), parent: folder.direct });
-        } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
-          nearby = Math.max(nearby, score(entry.name.slice(0, -3)));
-        }
-      }
-    } catch (error) {
-      if (!["EACCES", "ENOENT", "ENOTDIR", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-      partial = true;
-      continue;
-    }
-    // A matched parent alone should not recommend every child. A large folder gets no size bonus.
-    if (folder.path && (folder.direct || nearby))
-      matches.push({ path: folder.path, points: 2 * folder.direct + folder.parent + nearby });
-    if (remaining < 0) break;
-  }
-  matches.sort((a, b) => b.points - a.points || a.path.localeCompare(b.path));
-  return { matches, partial };
 }
 
 async function chooseFolder(ctx: ExtensionCommandContext, fallback: string, result: Awaited<ReturnType<typeof recommend>>) {
