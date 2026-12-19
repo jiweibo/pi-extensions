@@ -4,11 +4,11 @@
 
 ## 安装
 
-在存放 Vault 的 Mac 上运行 Pi。扩展由 \`index.ts\`、本地推荐模块 \`recommendation.mjs\` 和 TypeScript 声明组成；不需要额外 CLI、Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
+在存放 Vault 的 Mac 上运行 Pi。扩展由 `index.ts`、本地推荐模块 `recommendation.mjs` 和 TypeScript 声明组成；不需要额外 CLI、Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
 
 以下命令安装本次功能分支的三个文件，也可用于升级。下载完成后逐个询问是否覆盖已有文件；如果修改过源码，请先备份。
 
-\`\`\`bash
+```bash
 (
   set -eu
   dir="$HOME/.pi/agent/extensions/pi-obsidian"
@@ -23,10 +23,10 @@
     mv -i "$tmp/$file" "$dir/$file"
   done
 )
-\`\`\`
+```
 
-- **首次安装**后按下方说明配置笔记库。已有仓库源码时，也可以在仓库根目录执行 \`sh install.sh pi-obsidian\` 安装。脚本会保留内容不同的已有文件并停止。
-- **升级**时，按提示覆盖三个扩展文件，然后在 Pi 中执行 \`/reload\`。原有的 \`obsidian.json\` 和笔记无需迁移。
+- **首次安装**后按下方说明配置笔记库。已有仓库源码时，也可以在仓库根目录执行 `sh install.sh pi-obsidian` 安装。脚本会保留内容不同的已有文件并停止。
+- **升级**时，按提示覆盖三个扩展文件，然后在 Pi 中执行 `/reload`。原有的 `obsidian.json` 和笔记无需迁移。
 
 ## 配置
 
@@ -81,15 +81,15 @@
 
 匹配采用三层组合：
 
-1. **术语归一化**：NFKC、大小写统一、CamelCase 拆分，并保留相邻英文词组合。因此 \`KV Cache\` 与 \`KVCache\`、\`CUDA Graph\` 与 \`CudaGraph\` 可以得到相同的规范词项。
+1. **术语归一化**：NFKC、大小写统一、CamelCase 拆分，并保留相邻英文词组合。因此 `KV Cache` 与 `KVCache`、`CUDA Graph` 与 `CudaGraph` 可以得到相同的规范词项。
 2. **字符 N-gram 兜底**：对标题和一级标题中的词计算字符 bigram/trigram Dice 相似度，阈值为 0.55；只对焦点词做模糊匹配，控制扫描成本并减少正文噪声。
 3. **关键词加权**：标题/一级标题权重为 4，正文为 1；目录名权重为 2，笔记文件名为 1；再按词项在候选名称中的稀有程度加权，父目录只提供较小的上下文分。
 
-**目录推荐在本机完成。** 扩展只读取目录项和 Markdown 文件名，不打开已有笔记正文，也不把扫描到的目录名和笔记名发送给模型。指定 \`--to\` 时跳过推荐扫描。 \`--summary\` 会先调用一次当前模型生成总结。在目录菜单按 Esc 可以取消写入，此时总结请求已经完成。
+**目录推荐在本机完成。** 扩展只读取目录项和 Markdown 文件名，不打开已有笔记正文，也不把扫描到的目录名和笔记名发送给模型。指定 `--to` 时跳过推荐扫描。`--summary` 会先调用一次当前模型生成总结。在目录菜单按 Esc 可以取消写入，此时总结请求已经完成。
 
 单次最多检查 1,000 个目录和 20,000 个条目。正文超过 64,000 个字符时取首尾各 32,000 个字符用于匹配，不影响实际保存的内容。扫描受限时菜单会提示。
 
-**离线对比基准**：从仓库根目录运行 \`node pi-obsidian/tests/recommendation-benchmark.mjs\`，使用合成目录比较术语归一化、字符 N-gram、关键词加权和组合方案的 Top-1、Top-5 与扫描耗时；不会访问真实 Vault。
+**离线对比基准**：从仓库根目录运行 `node pi-obsidian/tests/recommendation-benchmark.mjs`，使用合成目录比较术语归一化、字符 N-gram、关键词加权和组合方案的 Top-1、Top-5 与扫描耗时；不会访问真实 Vault。
 
 ## 启用 AI 总结
 
