@@ -162,6 +162,14 @@ export default function register(pi: ExtensionAPI) {
     await context.prepare(ctx, life.signal);
   });
 
+  // piw disables global extensions. Keep this command available in standalone installs.
+  pi.registerCommand("exit", {
+    description: "退出 Pi（保留 /quit）",
+    async handler(args, ctx) {
+      if (args.trim()) return ctx.ui.notify("用法 /exit", "warning");
+      ctx.shutdown();
+    },
+  });
   pi.registerCommand("ws", {
     description: "Switch remote project (reopens Pi and resumes the target session)",
     getArgumentCompletions: s => names.includes(s.trim()) ? null : names.filter(n => n.startsWith(s)).map(n => ({ value: n, label: n })),

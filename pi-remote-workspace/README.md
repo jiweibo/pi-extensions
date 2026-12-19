@@ -1,10 +1,12 @@
-# Pi Remote Workspace 0.2.0
+# Pi Remote Workspace 0.2.1
 
 在 Mac 或 Linux 终端里运行 Pi，直接读写远端仓库、执行 Bash、查看 GPU、提交耗时任务。适合在同一台笔记本上切换 MMA、vLLM 和多台 GPU 机器。远端只需已有的 SSH、Python 3 和 Bash，无需安装 Pi、常驻服务或同步仓库。
 
 基于 [Pi 官方 ssh.ts](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/examples/extensions/ssh.ts) 的工具替换方式开发。验证版本为 Pi 1.10.0。源码、配置样例和回归测试均在本包中。0.2.0 加入上下文统计、固定项、编译日志回看、重复读取清理、Git 版本感知、工程摘要和项目记忆。继续沿用原工作区和会话目录，未接入 RunRelay。
 
-**从 0.1.0 升级**  退出正在运行的 piw，从本仓库根目录重新安装。已存在的工作区配置和会话保持原位。首次安装请先看第 1 节。上下文命令和使用示例见第 4 节。
+0.2.1 内置 `/exit`。它请求 Pi 正常退出，保留 `/quit`。通过 `/job submit` 提交的任务可在重新进入后用 `/jobs` 查看。远程模式不会自动加载全局扩展，使用本命令无需另外安装 Pi Exit。
+
+**从旧版升级**  退出正在运行的 piw，从本仓库根目录重新安装。已存在的工作区配置和会话保持原位。首次安装请先看第 1 节。上下文命令和使用示例见第 4 节。
 
 ```bash
 cd pi-remote-workspace

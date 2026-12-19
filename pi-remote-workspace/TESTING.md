@@ -1,5 +1,11 @@
 # 验证记录与复测
 
+## 0.2.1 退出命令回归
+
+在 Pi 1.10.0 上通过 TypeScript 检查和 28 项自动化测试。本机回环 SSH 的 fullscreen 和 regular 测试均验证了带参数的 `/exit` 只提示用法，单独输入 `/exit` 返回状态码 0，未触发额外模型请求。重新进入后可取回刚才提交的后台任务及结果，再用 `/quit` 退出。复测命令见下方回环测试部分。
+
+## 0.2.0 基线
+
 2026-12-19 · Pi Remote Workspace 0.2.0
 
 本次使用 Debian 13 x86_64、Node.js 24.24.0、Pi 1.10.0、OpenSSH 10.0p2 和 Python 3.12.16。官方示例来自 npm 的 @earendil-works/pi-coding-agent@1.10.0，examples/extensions/ssh.ts 的 SHA-256 是 c03bdef919457013e3798d10250f34255742fd3dc79885ac3d321b34f6a1149d。

@@ -10,14 +10,13 @@
 pi --no-extensions -e ./pi-recall/index.ts
 ```
 
-如需在常规 Pi 中自动加载，可从仓库根目录复制入口到个人扩展目录。已经使用旧版单文件 `pi-recall.ts` 时，请仅保留一份，避免重复注册命令。
+在仓库根目录执行以下命令，安装到 `~/.pi/agent/extensions/pi-recall/index.ts`。
 
 ```bash
-mkdir -p "$HOME/.pi/agent/extensions/pi-recall"
-cp -i pi-recall/index.ts "$HOME/.pi/agent/extensions/pi-recall/index.ts"
+sh install.sh pi-recall
 ```
 
-重启 Pi 或执行 `/reload`。卸载时移除上面复制的入口文件并重启。Remote Workspace 的 `piw` 启动器会关闭其他扩展的自动加载，远程会话中可用 `/ctx logs` 和 `/ctx raw ID` 回看折叠的工具结果。
+重启 Pi 或执行 `/reload`。卸载时移走对应的入口文件并重新加载。请只保留一份 Recall，避免同名命令重复注册。Remote Workspace 的 `piw` 启动器关闭其他扩展的自动加载，远程会话中可用 `/ctx logs` 和 `/ctx raw ID` 回看折叠的工具结果。
 
 ## 使用
 
