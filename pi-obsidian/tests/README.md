@@ -30,15 +30,16 @@ python3 pi-obsidian/tests/test_ui.py --mode fullscreen --ssh
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   mkdir "$tmp/tests"
-  cp pi-obsidian/index.ts "$tmp/"
-  cp pi-obsidian/tests/obsidian.test.mjs "$tmp/tests/"
+  cp pi-obsidian/index.ts pi-obsidian/recommendation.mjs pi-obsidian/recommendation.d.mts "$tmp/"
+  cp pi-obsidian/tests/obsidian.test.mjs pi-obsidian/tests/recommendation.test.mjs pi-obsidian/tests/recommendation-benchmark.mjs "$tmp/tests/"
   cd "$tmp"
   echo '{"type":"module","private":true}' > package.json
   npm install --ignore-scripts --no-audit --no-fund --no-save \
     @earendil-works/pi-coding-agent@1.10.0 typescript@5.9.3 @types/node@24.10.1
   node_modules/.bin/tsc --noEmit --module NodeNext --target ES2023 --strict --skipLibCheck index.ts
-  node --test tests/obsidian.test.mjs
+  node --test tests/obsidian.test.mjs tests/recommendation.test.mjs
+  node tests/recommendation-benchmark.mjs
 )
 ```
 
-覆盖分支过滤、上下文编辑、目录推荐排序、无匹配时的选择、手动输入、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。
+覆盖分支过滤、上下文编辑、目录推荐排序、KV Cache/KVCache 与 CUDA Graph/CudaGraph 归一化、N-gram 模糊匹配、标题/正文权重、笔记正文不读取、扫描边界、无匹配时的选择、手动输入、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。基准脚本使用合成目录报告四种策略的 Top-1、Top-5 和扫描耗时。
