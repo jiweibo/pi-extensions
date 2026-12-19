@@ -11,7 +11,7 @@ export const configPath = resolve(process.env.PIW_CONFIG || join(homedir(), ".co
 export const stateDir = resolve(process.env.PIW_STATE || join(homedir(), ".pi/rw"));
 export type Target = {
   host: string; root: string; conda?: { script: string; env: string };
-  agents?: boolean; gpuSeconds?: number;
+  agents?: boolean;
 };
 export type Config = {
   defaultProject: string; projects: Record<string, Target>; multiplex?: boolean; sshConfig?: string;
@@ -29,9 +29,7 @@ export function loadConfig(path = configPath): Config {
         !/^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(p.host) ||
         !validPath(p.root) || posix.resolve(p.root) === "/") throw Error("Invalid name, host or root for " + name);
     p.root = posix.resolve(p.root);
-    const t = p.gpuSeconds ?? 0;
-    if (!Number.isInteger(t) || (t !== 0 && (t < 3 || t > 3600)) ||
-        (p.agents !== undefined && typeof p.agents !== "boolean")) throw Error("Invalid gpuSeconds or agents for " + name);
+    if (p.agents !== undefined && typeof p.agents !== "boolean") throw Error("Invalid agents for " + name);
     if (p.conda !== undefined && (!p.conda || typeof p.conda.script !== "string" ||
         !validPath(p.conda.script.replace(/^~\//, "/")) || typeof p.conda.env !== "string" ||
         !(alias.test(p.conda.env) || validPath(p.conda.env)))) throw Error("Invalid conda for " + name);
@@ -41,10 +39,10 @@ export function loadConfig(path = configPath): Config {
 
 export function workspace(c: Config, name: string, state = stateDir) {
   if (!Object.hasOwn(c.projects, name)) throw Error("Unknown project: " + name);
-  const target = c.projects[name]!;
-  const key = createHash("sha256").update(JSON.stringify([name, target.host, target.root])).digest("hex").slice(0, 20);
+  const { host, root, agents, conda } = c.projects[name]!;
+  const key = createHash("sha256").update(JSON.stringify([name, host, root])).digest("hex").slice(0, 20);
   const dir = join(state, name + "-" + key);
-  return { ...target, name, key, cwd: join(dir, "cwd"), sessions: join(dir, "sessions"),
+  return { host, root, agents, conda, name, key, cwd: join(dir, "cwd"), sessions: join(dir, "sessions"),
     multiplex: c.multiplex !== false, sshConfig: c.sshConfig, sockets: join(state, "cm") };
 }
 export type Workspace = ReturnType<typeof workspace>;
@@ -68,8 +66,9 @@ export function sshArgs(w: Workspace) {
 const worker = readFileSync(join(here, "worker.py"), "utf8");
 const program = "python3 -I -c '" + worker.replaceAll("'", "'\\''") + "'";
 type CallOptions = { signal?: AbortSignal; timeout?: number; onData?: (b: Buffer) => void };
-export function request(w: Workspace, op: string, data: Record<string, unknown> = {}, opts: CallOptions = {}): Promise<any> {
-  const payload = JSON.stringify({ op, data, key: w.key, root: w.root, conda: w.conda, agents: w.agents !== false });
+type Operation = "probe" | "shell" | "ls" | "read" | "write";
+export function request(w: Workspace, op: Operation, data: Record<string, unknown> = {}, opts: CallOptions = {}): Promise<any> {
+  const payload = JSON.stringify({ op, data, root: w.root, conda: w.conda, agents: w.agents !== false });
   return new Promise((ok, fail) => {
     opts.signal?.throwIfAborted();
     const child = spawn("ssh", [...sshArgs(w), program], { stdio: "pipe" });

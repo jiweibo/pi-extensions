@@ -4,9 +4,8 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { setTimeout as sleep } from "node:timers/promises";
 import { loadConfig, workspace, request, sshArgs } from "../transport.ts";
-import register, { completion, gpuLine, remotePath, remoteTools } from "../index.ts";
+import register, { completion, remotePath, remoteTools } from "../index.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "piw-"));
 const file = join(tmp, "workspaces.json");
@@ -22,16 +21,15 @@ after(() => {
 mkdirSync(root);
 writeFileSync(script, 'conda(){ test "$1" = activate && export CONDA_DEFAULT_ENV="$2"; }\n');
 const c = { defaultProject: "A", multiplex: false, projects: {
-  A: { host: "h20", root, conda: { script, env: "ml" } },
-  B: { host: "gpu2", root }, C: { host: "h20", root },
+  A: { host: "dev-a", root, conda: { script, env: "ml" } },
+  B: { host: "dev-b", root }, C: { host: "dev-a", root },
 } };
 writeFileSync(file, JSON.stringify(c));
 const a = workspace(loadConfig(file), "A", tmp);
 const b = workspace(c, "B", tmp);
 const writeExe = (name, data) => writeFileSync(join(tmp,name), "#!/bin/bash\n" + data, {mode:0o700});
 // Intercept the executable, not the worker. No system credentials or network are used.
-writeExe("ssh", '[[ "${@: -2:1}" == offline ]] && exit 255\nexec /bin/bash -c "${!#}"\n');
-writeExe("nvidia-smi", 'echo "0, 76, 101, 202, 45"; echo "1, 6, 100, 303, N/A"');
+writeExe("ssh", 'echo request >> "$HOME/requests"\n[[ "${@: -2:1}" == offline ]] && exit 255\nexec /bin/bash -c "${!#}"\n');
 const tools = {}, hooks = {};
 remoteTools({registerTool: t => { tools[t.name] = t; }, on: (n, h) => { hooks[n] = h; }}, a);
 const invoke = (name,args) => tools[name].execute("example",args);
@@ -39,9 +37,12 @@ const fetchText = async p => (await invoke("read",{path:p})).content[0].text;
 const run = (args, opts={}) => execFileSync(process.execPath, ["piw.ts", ...args], {encoding:"utf8",stdio:"pipe",...opts});
 
 test("default project, project/server listing and doctor", () => {
-  assert.match(run(["--list"]), /\* A h20/);
-  assert.match(run(["--doctor","--host","gpu2"]), /B-.*sessions/);
-  assert.throws(() => run(["--host","h20"]), /Choose --project/);
+  assert.match(run(["--list"]), /\* A dev-a/);
+  assert.ok(!existsSync(join(tmp,"requests")));
+  const stdout = run(["--doctor","--host","dev-b"]);
+  assert.match(stdout, /B-.*sessions/);
+  assert.equal(readFileSync(join(tmp,"requests"),"utf8"),"request\n");
+  assert.throws(() => run(["--host","dev-a"]), /Choose --project/);
   assert.throws(() => run(["--project","missing"]), /Unknown project/);
   assert.throws(() => run(["--session-dir","local"]), /Unknown option/);
 });
@@ -51,7 +52,7 @@ test("project, host and root each contribute to a separate session key", () => {
     assert.notEqual(x.key,a.key);
 });
 test("malformed configuration and unsafe SSH options rejected", () => {
-  for (const entry of [{host:"-oProxyCommand=id"},{root:"../hello"},{root:"/"},{gpuSeconds:1},{conda:{env:"x"}}]) {
+  for (const entry of [{host:"-oProxyCommand=id"},{root:"../hello"},{root:"/"},{agents:1},{conda:{env:"x"}}]) {
     writeFileSync(join(tmp,"bad"),JSON.stringify({...c,projects:{A:{...c.projects.A,...entry}}}));
     assert.throws(() => loadConfig(join(tmp,"bad")));
   }
@@ -68,7 +69,7 @@ test("OpenSSH effective flags, hashed alias separation, private sockets", () => 
   assert.equal(statSync(x.sockets).mode & 0o777,0o700);
   assert.ok(["-oControlMaster=auto","-oControlPersist=120","-oStrictHostKeyChecking=yes","-oBatchMode=yes"].every(v=>args.includes(v)));
   const cp = w => sshArgs(w).find(k=>k.startsWith("-oControlPath="));
-  assert.notEqual(cp(x), cp({...x,host:"gpu2"}));
+  assert.notEqual(cp(x), cp({...x,host:"dev-b"}));
   assert.match(cp(x),/%C$/);
   const effective=execFileSync("/usr/bin/ssh",["-G","-F","/dev/null",...args],{encoding:"utf8"});
   assert.match(effective,/controlmaster auto/i);
@@ -134,78 +135,71 @@ test("remote @ path completion with spaces, Unicode and no local fallback", asyn
   assert.equal(await get("@outside/"),null);
   assert.equal(await get("@missing"),null);
 });
-test("two synthetic GPUs, unavailable sensor, no ANSI injection", async () => {
-  const lines=gpuLine(await request(a,"gpu"));
-  assert.deepEqual(lines,["#0 76% 101/202MiB 45°C","#1 6% 100/303MiB ?°C"]);
-  assert.ok(!gpuLine(["0,\x1b[31m,0,1,2"])[0].includes("\x1b"));
-});
-test("background log, duplicate protection, separate project, final status after reconnect", async () => {
-  const id="1234567890abcdef";
-  const data={id,command:'echo "$CONDA_DEFAULT_ENV"; sleep .65; echo end; exit 7'};
-  await request(a,"submit",data);
-  await assert.rejects(request(a,"submit",data));
-  await assert.rejects(request(b,"status",{id}),/Unknown job/);
-  assert.ok((await request(a,"jobs")).some(j=>j.id===id));
-  await sleep(900);
-  const result=await request({...a},"log",{id});
-  assert.equal(result.code,7);
-  assert.equal(result.tail,"ml\nend");
-  await assert.rejects(request(a,"stop",{id}));
-  await assert.rejects(request(a,"log",{id:"../state"}));
-});
-test("stop only targets a verified live job process group", async () => {
-  const id="1234567890abcdee";
-  const r=await request(a,"submit",{id,command:"sleep 10"});
-  await sleep(180);
-  assert.equal(r.state,"running");
-  assert.equal((await request(a,"stop",{id})).state,"stop requested");
-  await sleep(250);
-  assert.equal((await request(a,"status",{id})).state,"failed");
-});
-test("active tool list, context injection and guard against cross-project resume", async () => {
-  const events={}, commands={};
-  process.env.PIW_LAUNCH=JSON.stringify({w:a,names:["A","B"],next:join(tmp,"next")});
-  const api={on:(n,h)=>events[n]=h,registerTool(){},registerCommand:(n,h)=>commands[n]=h,
-    setActiveTools: names=>assert.deepEqual(names,["read","write","edit","bash"])};
-  register(api);
-  const ctx={cwd:a.cwd,mode:"rpc",sessionManager:{getSessionDir:()=>a.sessions},ui:{notify(){}}};
-  await events.session_start({},ctx);
-  const e={systemPromptOptions:{sections:{}}};
-  await events.before_agent_start(e,ctx);
-  assert.equal(e.systemPromptOptions.contextFiles[0].content,"A_RULE");
-  assert.equal(e.systemPromptOptions.cwd,root);
-  assert.ok(events.session_before_switch({targetSessionFile:join(b.sessions,"b.jsonl")},ctx).cancel);
-  assert.ok(events.tool_call({toolName:"powershell"}).block);
-  assert.equal(events.session_before_switch({targetSessionFile:join(a.sessions,"a.jsonl")},ctx),undefined);
-  events.session_shutdown();
-});
-test("AGENTS system context excludes disabled files, shutdown cancels periodic status",async () => {
-  const hooks={}, commands={}, updates=[];
-  const config={ ...a, agents:false, gpuSeconds:3 };
-  process.env.PIW_LAUNCH=JSON.stringify({w:config,names:["A","B"],next:join(tmp,"switch")});
-  register({on:(n,h)=>hooks[n]=h,registerTool(){},registerCommand:(n,h)=>commands[n]=h,setActiveTools(){}});
+function launchContext(w, agents=null) {
+  const events={}, commands={}, next=join(tmp,"switch");
+  process.env.PIW_LAUNCH=join(tmp,"workspace.json");
+  writeFileSync(process.env.PIW_LAUNCH,JSON.stringify({w,agents,names:["A","B"],next}));
+  register({on:(n,h)=>events[n]=h, registerTool(){}, registerCommand:(n,h)=>commands[n]=h,
+    setActiveTools:names=>assert.deepEqual(names,["read","write","edit","bash"])});
+  return {events, commands, next};
+}
+
+test("only remote context, workspace selection and the exit alias are registered", () => {
+  const {events,commands}=launchContext(a,"A_RULE");
+  assert.deepEqual(Object.keys(commands).sort(), ["exit","ws"]);
+  assert.deepEqual(Object.keys(events).sort(), [
+    "before_agent_start","session_before_switch","session_start","tool_call","user_bash"
+  ]);
+  const status=[];
   const ctx={cwd:a.cwd,mode:"tui",sessionManager:{getSessionDir:()=>a.sessions},
-    ui:{setStatus:(n,v)=>updates.push([n,v]),notify(){},addAutocompleteProvider(){}}};
-  await hooks.session_start({},ctx);
-  const event={systemPromptOptions:{sections:{}}};
-  await hooks.before_agent_start(event,ctx);
-  assert.deepEqual(event.systemPromptOptions.contextFiles,[]);
-  for(let i=0;i<30&&!updates.some(([k])=>k==="gpu");i++) await sleep(50);
-  assert.ok(updates.some(([k,v])=>k==="gpu"&&v.includes("76%")));
-  await commands.gpu.handler("off",ctx);
-  assert.deepEqual(updates.at(-1),["gpu",undefined]);
-  hooks.session_shutdown();
+    ui:{setStatus:(n,v)=>status.push([n,v]),notify(){},addAutocompleteProvider(){}}};
+  const requests=readFileSync(join(tmp,"requests"),"utf8");
+  events.session_start({},ctx);
+  for (let i=0;i<3;i++) {
+    const event={systemPromptOptions:{sections:{}}};
+    events.before_agent_start(event,ctx);
+    assert.deepEqual(event.systemPromptOptions.contextFiles,[{path:join(root,"AGENTS.md"),content:"A_RULE"}]);
+    assert.equal(event.systemPromptOptions.cwd,root);
+  }
+  assert.deepEqual(status,[["workspace","SSH A · dev-a"]]);
+  assert.equal(readFileSync(join(tmp,"requests"),"utf8"),requests);
+  assert.ok(events.tool_call({toolName:"powershell"}).block);
 });
-test("workspace switch only while idle, exact command runs without an extra Enter", async()=>{
-  const next=join(tmp,"switch"),commands={};let quit=false;
-  process.env.PIW_LAUNCH=JSON.stringify({w:a,names:["A","B"],next});
-  register({on(){},registerTool(){},registerCommand:(n,h)=>commands[n]=h});
-  const ctx={mode:"tui",isIdle:()=>false,ui:{notify(){}},shutdown(){quit=true;}};
+
+test("no cross-project session switch or startup, including identical remote roots", () => {
+  const {events}=launchContext(a);
+  let stopped=false;
+  const ctx={cwd:a.cwd,sessionManager:{getSessionDir:()=>b.sessions},ui:{notify(){}},shutdown(){stopped=true;}};
+  events.session_start({},ctx);
+  assert.ok(stopped);
+  assert.ok(events.session_before_switch({targetSessionFile:join(b.sessions,"b.jsonl")},ctx).cancel);
+  assert.equal(events.session_before_switch({targetSessionFile:join(a.sessions,"a.jsonl")},ctx),undefined);
+});
+
+test("legacy config uses the same workspace paths and no extra remote operations", async () => {
+  const file=join(tmp,"legacy.json");
+  writeFileSync(file,JSON.stringify({...c,projects:{A:{...c.projects.A,gpuSeconds:10}}}));
+  const legacy=workspace(loadConfig(file),"A",tmp);
+  assert.deepEqual(legacy,a);
+  const {events}=launchContext(legacy);
+  const event={systemPromptOptions:{sections:{},contextFiles:[{path:"local"}]}};
+  events.before_agent_start(event);
+  assert.deepEqual(event.systemPromptOptions.contextFiles,[]);
+  for (const op of ["gpu","jobs","git","submit"])
+    await assert.rejects(request(a,op),/Unknown operation/);
+});
+
+test("workspace switch is idle-only, accepts selection and ignores unknown or unchanged targets", async()=>{
+  const {commands,next}=launchContext(a);
+  let quit=false;
+  const ctx={mode:"tui",isIdle:()=>false,ui:{notify(){},select:async()=>"B"},shutdown(){quit=true;}};
   assert.equal(commands.ws.getArgumentCompletions("B"),null);
   await commands.ws.handler("B",ctx);
-  assert.equal(quit,false);
   ctx.isIdle=()=>true;
-  await commands.ws.handler("B",ctx);
+  await commands.ws.handler("A",ctx);
+  await commands.ws.handler("unknown",ctx);
+  assert.ok(!quit && !existsSync(next));
+  await commands.ws.handler("",ctx);
   assert.ok(quit);
   assert.equal(readFileSync(next,"utf8"),"B");
 });

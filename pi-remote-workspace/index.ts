@@ -1,19 +1,16 @@
 // Based on Pi 1.10.0 packages/coding-agent/examples/extensions/ssh.ts (MIT).
-import { createHash, randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, posix, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createBashTool, createEditTool, createReadTool, createWriteTool,
-  type BashOperations, type ExtensionAPI, type ExtensionContext,
+  type BashOperations, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, type AutocompleteProvider } from "@earendil-works/pi-tui";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { request, type Workspace } from "./transport.ts";
-import { registerContext } from "./context.ts";
 
-type Launch = { w: Workspace; names: string[]; next: string };
-const clean = (s: string) => stripTerminalSequences(s).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
-const message = (e: unknown) => clean(e instanceof Error ? e.message : String(e));
+type Launch = { w: Workspace; names: string[]; next: string; agents: string | null };
 
 export function remotePath(w: Workspace, path: string) {
   for (const root of [w.cwd, w.root]) {
@@ -88,39 +85,10 @@ export function completion(w: Workspace, current: AutocompleteProvider): Autocom
   };
 }
 
-export function gpuLine(lines: string[]) {
-  return lines.map(line => {
-    const [id, load, used, total, temp] = line.split(",").map(s => /^\d+$/.test(s.trim()) ? s.trim() : "?");
-    return "#" + id + " " + load + "% " + used + "/" + total + "MiB " + temp + "°C";
-  });
-}
-
-type Job = { id: string; state: string; code?: number; tail?: string };
-const summary = (j: Job) => [j.id, j.state, j.code].filter(x => x !== undefined).join(" ");
 export default function register(pi: ExtensionAPI) {
   if (!process.env.PIW_LAUNCH) throw Error("Run piw. Do not install index.ts as a global extension.");
-  const { w, names, next }: Launch = JSON.parse(process.env.PIW_LAUNCH);
+  const { w, names, next, agents }: Launch = JSON.parse(readFileSync(process.env.PIW_LAUNCH, "utf8"));
   remoteTools(pi, w);
-  const context = registerContext(pi, w);
-  let agents: string | null = null;
-  let life = new AbortController();
-  let gpuTimer: ReturnType<typeof setTimeout> | undefined;
-  let gpuGeneration = 0;
-  function stopGpu() { gpuGeneration++; clearTimeout(gpuTimer); }
-  function monitor(ctx: ExtensionContext, seconds: number) {
-    stopGpu();
-    const generation = gpuGeneration;
-    if (!seconds) return ctx.ui.setStatus("gpu", undefined);
-    const tick = async () => {
-      const lines = await request(w, "gpu", {}, { signal: life.signal, timeout: 8 })
-        .then(gpuLine).catch(() => []);
-      if (generation !== gpuGeneration) return;
-      ctx.ui.setStatus("gpu", !lines.length ? "GPU unavailable" : lines[0] + (lines.length > 1 ? " +" + (lines.length - 1) : ""));
-      gpuTimer = setTimeout(tick, 1000 * (lines.length ? seconds : Math.max(30, seconds)));
-      gpuTimer.unref();
-    };
-    void tick();
-  }
 
   pi.on("session_before_switch", (event, ctx) => {
     if (event.targetSessionFile && dirname(resolve(event.targetSessionFile)) !== w.sessions) {
@@ -128,38 +96,24 @@ export default function register(pi: ExtensionAPI) {
       return { cancel: true };
     }
   });
-  pi.on("session_start", async (_event, ctx) => {
-    if (life.signal.aborted) life = new AbortController();
+  pi.on("session_start", (_event, ctx) => {
     if (ctx.sessionManager.getSessionDir() !== w.sessions || ctx.cwd !== w.cwd) {
       ctx.ui.notify("Workspace/session mismatch. Restart piw.", "error");
       return ctx.shutdown();
     }
     pi.setActiveTools(["read", "write", "edit", "bash"]);
-    try {
-      agents = (await request(w, "probe", {}, { signal: life.signal })).agents;
-    } catch (e) {
-      ctx.ui.notify(message(e), "error");
-      return ctx.shutdown();
-    }
     if (ctx.mode !== "tui") return;
     const status = w.name + " · " + w.host + ":" + w.root + (w.conda ? " [" + w.conda.env + "]" : "");
     ctx.ui.setStatus("workspace", "SSH " + w.name + " · " + w.host);
-    ctx.ui.notify("Remote Workspace · " + status + " · /ws  /gpu  /jobs  /ctx  /memory", "info");
+    ctx.ui.notify("Remote Workspace · " + status + " · /ws", "info");
     ctx.ui.addAutocompleteProvider(current => completion(w, current));
-    monitor(ctx, w.gpuSeconds ?? 0);
-    const signal = life.signal;
-    void request(w, "jobs", {}, { signal }).then((jobs: Job[]) => {
-      if (!signal.aborted && jobs.length) ctx.ui.notify("Recent jobs · /jobs\n" + jobs.slice(0, 3).map(summary).join("\n"), "info");
-    }).catch(() => {});
   });
-  pi.on("session_shutdown", () => { stopGpu(); life.abort(); });
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("before_agent_start", event => {
     const prompt = event.systemPromptOptions;
     prompt.cwd = w.root;
     prompt.contextFiles = agents === null ? [] : [{ path: posix.join(w.root, "AGENTS.md"), content: agents }];
     prompt.sections.remote_workspace = "SSH host " + w.host + ". Files and bash operate remotely. " +
       "Read @path references with read using project-relative paths. Each bash call starts a new shell.";
-    await context.prepare(ctx, life.signal);
   });
 
   // piw disables global extensions. Keep this command available in standalone installs.
@@ -180,42 +134,6 @@ export default function register(pi: ExtensionAPI) {
       if (!names.includes(dest)) return ctx.ui.notify("Unknown project", "error");
       writeFileSync(next, dest, { flag: "wx", mode: 0o600 });
       ctx.shutdown();
-    },
-  });
-  pi.registerCommand("gpu", {
-    description: "GPU details · /gpu on | off",
-    async handler(args, ctx) {
-      if (args.trim() === "off") return monitor(ctx, 0);
-      if (args.trim() === "on") return monitor(ctx, w.gpuSeconds || 10);
-      try {
-        const rows = gpuLine(await request(w, "gpu", {}, { timeout: 8 }));
-        ctx.ui.notify(rows.join("\n") || "No GPUs", "info");
-      } catch (e) { ctx.ui.notify(message(e), "warning"); }
-    },
-  });
-  pi.registerCommand("jobs", {
-    description: "List last 30 jobs for this project",
-    async handler(_args, ctx) {
-      try {
-        const jobs: Job[] = await request(w, "jobs");
-        ctx.ui.notify(jobs.map(summary).join("\n") || "No jobs", "info");
-      } catch (e) { ctx.ui.notify(message(e), "error"); }
-    },
-  });
-  pi.registerCommand("job", {
-    description: "submit <command> | log <id> | status <id> | stop <id>",
-    async handler(args, ctx) {
-      const parts = args.trim().match(/^(submit|log|status|stop)\s+([\s\S]+)$/);
-      if (!parts) return ctx.ui.notify("/job submit <command> | log/status/stop <id>", "warning");
-      const [, op, value] = parts;
-      const id = op === "submit" ? Date.now().toString(16).padStart(12, "0") + randomBytes(2).toString("hex") : value;
-      if (!/^[0-9a-f]{16}$/.test(id)) return ctx.ui.notify("Invalid job ID", "error");
-      if (op === "stop" && !await ctx.ui.confirm("Send SIGTERM?", w.name + " · " + id)) return;
-      if (op === "submit") ctx.ui.notify("Submitting " + id + " · check /jobs if disconnected", "info");
-      try {
-        const job: Job = await request(w, op, { id, command: op === "submit" ? value : undefined });
-        ctx.ui.notify(summary(job) + (job.tail ? "\n" + clean(job.tail) : ""), "info");
-      } catch (e) { ctx.ui.notify(id + " · " + message(e), "error"); }
     },
   });
 }

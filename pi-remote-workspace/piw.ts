@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { configPath, here, loadConfig, request, sshArgs, stateDir, workspace } from "./transport.ts";
 
@@ -53,7 +53,7 @@ async function main(args: string[]) {
   for (;;) {
     const w = workspace(c, name);
     // Only the read-only startup probe can fall back; never replay commands or writes.
-    const probe = () => request(w, "probe", { checkConda: false });
+    const probe = () => request(w, "probe");
     const info = await probe().catch(err => {
       if (!w.multiplex || !/ControlPath too long|muxclient: socket\(\):|unix_listener:|ControlPath too long for Unix domain socket/.test(err.message)) throw err;
       console.error("[piw] Control socket unavailable. Using independent SSH connections for this session.");
@@ -62,23 +62,23 @@ async function main(args: string[]) {
     });
     console.error(`[piw] ${name} → ${w.host}:${w.root} · AGENTS ${info.agents === null ? "off/missing" : "loaded"} · conda ${w.conda?.env || "off"}`);
     if (doctor) {
-      if (w.conda) await request(w, "probe");
       console.log("Session dir:", w.sessions);
       if (w.multiplex) {
         const cm = spawnSync("ssh", ["-O", "check", ...sshArgs(w)], { encoding: "utf8", timeout: 4000 });
         console.log("OpenSSH master:", cm.status === 0 ? "active" : "unavailable (check ControlPath and permissions)");
       } else console.log("OpenSSH master: disabled");
-      console.log("GPU:", await request(w, "gpu").catch(() => "unavailable (optional)"));
-      console.log("Recent jobs:", await request(w, "jobs"));
       return 0;
     }
     for (const dir of [w.cwd, w.sessions]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = mkdtempSync(join(stateDir, "launch-")), next = join(tmp, "next");
     try {
+      // Share the startup probe with Pi without exporting AGENTS.md in the environment.
+      const launchFile = join(tmp, "workspace.json");
+      writeFileSync(launchFile, JSON.stringify({ w, names, next, agents: info.agents }), { mode: 0o600 });
       const code = await launch(["--no-approve", "--no-extensions", "--no-builtin-tools", "--no-mcp",
         "--no-skills", "--no-prompt-templates", "--no-context-files", "-e", join(here, "index.ts"),
         "--session-dir", w.sessions, ...piArgs, ...(mode ? [mode] : [])],
-        w.cwd, { ...process.env, PIW_LAUNCH: JSON.stringify({ w, names, next }) });
+        w.cwd, { ...process.env, PIW_LAUNCH: launchFile });
       if (code || !existsSync(next)) return code;
       name = readFileSync(next, "utf8");
       mode = "-c";

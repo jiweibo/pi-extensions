@@ -18,7 +18,7 @@ pi --no-extensions -e ./pi-recall/index.ts
 sh install.sh pi-recall
 ```
 
-重启 Pi 或执行 `/reload`。卸载时移走对应的入口文件并重新加载。请只保留一份 Recall，避免同名命令重复注册。Remote Workspace 的 `piw` 启动器关闭其他扩展的自动加载，远程会话中可用 `/ctx logs` 和 `/ctx raw ID` 回看折叠的工具结果。
+重启 Pi 或执行 `/reload`。卸载时移走对应的入口文件并重新加载。请只保留一份 Recall，避免同名命令重复注册。Remote Workspace 的 `piw` 启动器关闭其他扩展的自动加载。
 
 ## 使用
 

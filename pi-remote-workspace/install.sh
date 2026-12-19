@@ -18,7 +18,7 @@ if [ -e "$bin" ] || [ -L "$bin" ]; then
     fi
 fi
 mkdir -p "$app" "$HOME/.local/bin" "$config"
-for file in piw.ts index.ts context.ts memory.ts compaction.ts transport.ts worker.py package.json LICENSE; do
+for file in piw.ts index.ts transport.ts worker.py package.json LICENSE; do
     cp "$file" "$app/$file"
 done
 chmod 700 "$app/piw.ts"

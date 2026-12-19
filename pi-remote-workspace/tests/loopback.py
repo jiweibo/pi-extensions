@@ -22,9 +22,6 @@ CALLS = [
     ("edit", {"path": "pi-generated.txt", "edits": [{"oldText": "origin", "newText": "changed"}]}),
     ("read", {"path": "pi-generated.txt"}),
     ("bash", {"command": "cat pi-generated.txt"}),
-    ("read", {"path": "gdn.txt"}),
-    ("read", {"path": "gdn.txt"}),
-    ("bash", {"command": "./ninja"}),
 ]
 
 
@@ -96,29 +93,11 @@ def run(d, mode, port):
     for folder in [home, a, b, d/"remote-home"]:
         folder.mkdir()
     (a/"AGENTS.md").write_text("REMOTE_A_CONTEXT")
-    (a/"gdn.txt").write_text("SYNTHETIC_GDN_V1" + " data" * 150)
-    (a/"ninja").write_text("""#!/bin/bash
-for i in {1..300}; do
-  echo "Compiling fixture file number $i"
-  if [[ $i = 150 ]]; then echo "HIDDEN_RAW_MIDDLE"; echo "warning: TEST_METRIC 13.5 ms"; fi
-done
-""")
-    (a/"ninja").chmod(0o700)
-
-    def git(*args):
-        return subprocess.check_output(["git", "-c", "user.name=Local", "-c", "user.email=local@example.invalid",
-                                        "-c", "commit.gpgsign=false", *args], cwd=a, text=True,
-                                       env={"HOME": str(home), "PATH": os.environ["PATH"],
-                                            "GIT_CONFIG_NOSYSTEM": "1"}).strip()
-
-    git("init", "-q", "-b", "main")
-    git("add", "gdn.txt")
-    git("commit", "-qm", "test v1")
-    first = git("rev-parse", "HEAD")
+    (a/"demo.txt").write_text("only on A")
     (b/"AGENTS.md").write_text("REMOTE_B_CONTEXT")
     (d/"conda.sh").write_text('conda() { [[ "$1" == activate ]] && export CONDA_DEFAULT_ENV="$2"; }\n')
-    config = {"defaultProject": "mma", "multiplex": "--mux" in sys.argv or "--fallback" in sys.argv, "sshConfig": str(d/"config"),
-              "projects": {"mma": {"host": "loopA", "root": str(a)}, "vllm": {"host": "loopB", "root": str(b),
+    config = {"defaultProject": "api", "multiplex": "--mux" in sys.argv or "--fallback" in sys.argv, "sshConfig": str(d/"config"),
+              "projects": {"api": {"host": "loopA", "root": str(a)}, "web": {"host": "loopB", "root": str(b),
                            "conda": {"script": str(d/"conda.sh"), "env": "cuda-qa"}}}}
     env = dict(HOME=str(home), LANG="C.UTF-8", TERM="xterm-256color", PI_OFFLINE="1",
                PATH=str(HERE/"node_modules/.bin") + ":" + os.environ["PATH"], NO_PROXY="127.0.0.1")
@@ -129,7 +108,6 @@ done
     assert json.loads(target.read_text()) == config
     agent = home/".pi/agent"
     agent.mkdir(parents=True, exist_ok=True)
-    (agent/"settings.json").write_text(json.dumps({"compaction": {"keepRecentTokens": 10}}))
     (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
         "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions", "apiKey": "test-only",
         "models": [{"id": "test"}]}}}))
@@ -161,100 +139,78 @@ done
     p = start(True)
     try:
         expect("Remote Workspace")
-        p.send("@gd")
-        expect("gdn.txt")
+        p.send("@dem")
+        expect("demo.txt")
         p.send("\x1b")
         time.sleep(.3)
         p.send("\x15")
         time.sleep(.3)
-        send("/pin PIN_A_ONLY")
-        expect("Pinned")
-        send("/memory experiment LOCAL_RECORD_ONLY GDN")
-        expect("Saved")
         send("first A context")
-        expect("SYNTHETIC_REPLY_8")
+        expect("SYNTHETIC_REPLY_5")
         assert (a/"pi-generated.txt").read_text() == "changed\n"
+        assert not (b/"pi-generated.txt").exists()
         assert {t["function"]["name"] for t in SEEN[0]["tools"]} == {"read", "edit", "write", "bash"}
         assert "REMOTE_A_CONTEXT" in str(SEEN[0]["messages"])
         for request in SEEN[3:5]:
             assert request["messages"][-1]["content"] == "changed\n"
-        assert "PIN_A_ONLY" in str(SEEN[0]) and first in str(SEEN[0])
-        assert str(SEEN[6]["messages"]).count("SYNTHETIC_GDN_V1") == 1
-        assert "[piw duplicate" in str(SEEN[6])
-        assert "HIDDEN_RAW_MIDDLE" not in str(SEEN[7]) and "TEST_METRIC" in str(SEEN[7])
-        assert "[piw build" in str(SEEN[7])
-        send("/ctx stats")
-        expect("Context estimate")
-        send("/ctx logs")
-        p.expect(r"build · /ctx raw ([0-9a-f]{8})")
-        log_id = p.match.group(1)
-        send("/ctx raw " + log_id)
-        expect("Raw · " + log_id)
-        p.send("G")
-        expect("Compiling fixture file number 300")
-        p.send("q")
-        time.sleep(.5)
-        send("/ws vllm")
-        expect("Remote Workspace")
-        send('!echo "$CONDA_DEFAULT_ENV"')
+
+        send("/ws web")
+        expect("SSH web · loopB")
+        send('!echo "$CONDA_DEFAULT_ENV" && pwd')
         expect("cuda-qa")
-        send("new B context")
-        expect("SYNTHETIC_REPLY_9")
-        assert "REMOTE_B_CONTEXT" in str(SEEN[-1]["messages"]) and "first A context" not in str(SEEN[-1]["messages"])
-        assert "PIN_A_ONLY" not in str(SEEN[-1])
-        send("/memory search GDN")
-        expect("0 matches")
-        (a/"gdn.txt").write_text("SYNTHETIC_GDN_V2")
-        git("commit", "-qam", "test v2")
-        second = git("rev-parse", "HEAD")
-        send("/ws mma")
-        expect("SSH mma · loopA")
-        send("second A context with a few extra words for the checkpoint")
-        expect("SYNTHETIC_REPLY_10")
-        assert "first A context" in str(SEEN[-1]["messages"]) and "new B context" not in str(SEEN[-1]["messages"])
-        assert second in str(SEEN[-1]) and "PIN_A_ONLY" in str(SEEN[-1])
-        assert "SYNTHETIC_GDN_V1" not in str(SEEN[-1]) and "[piw stale" in str(SEEN[-1])
-        send("/memory search gdn")
-        expect("1 matches")
-        send("/ctx compact")
-        expect("Checkpoint saved")
-        assert "PIW_CHECKPOINT_V1" in str(SEEN[-1]) and second in str(SEEN[-1])
-        assert "TEST_METRIC 13.5 ms" in str(SEEN[-1]) and "HIDDEN_RAW_MIDDLE" not in str(SEEN[-1])
-        assert "SYNTHETIC_GDN_V1" not in str(SEEN[-1])
-        checkpoint = "SYNTHETIC_REPLY_" + str(len(SEEN))
-        send("/job submit sleep 3 && echo JOB_FINISHED")
-        p.expect(r"([0-9a-f]{16}) running")
-        job = p.match.group(1)
-        requests_before_exit = len(SEEN)
-        send("/exit extra")
-        expect("用法 /exit")
+        expect(str(b))
+        send("first B context")
+        expect("SYNTHETIC_REPLY_6")
+        payload = str(SEEN[-1]["messages"])
+        assert "REMOTE_B_CONTEXT" in payload and "first B context" in payload
+        assert "first A context" not in payload and "REMOTE_A_CONTEXT" not in payload
+        assert "pi-generated.txt" not in payload
+
+        (a/"AGENTS.md").write_text("UPDATED_RULE_A")
+        send("/ws api")
+        expect("SSH api · loopA")
+        send("second A context")
+        expect("SYNTHETIC_REPLY_7")
+        payload = str(SEEN[-1]["messages"])
+        assert "first A context" in payload and "pi-generated.txt" in payload
+        assert "UPDATED_RULE_A" in payload and "first B context" not in payload
+        assert "REMOTE_B_CONTEXT" not in payload and "cuda-qa" not in payload
+
+        send("/ws web")
+        expect("SSH web · loopB")
+        send("second B context")
+        expect("SYNTHETIC_REPLY_8")
+        payload = str(SEEN[-1]["messages"])
+        assert "first B context" in payload and "REMOTE_B_CONTEXT" in payload
+        assert "second A context" not in payload and "UPDATED_RULE_A" not in payload
         send("/exit")
         p.expect(pexpect.EOF)
         p.close()
-        assert p.exitstatus == 0 and len(SEEN) == requests_before_exit
-        print("OK /exit without a model request", flush=True)
-        time.sleep(3.5)
+        assert p.exitstatus == 0 and len(SEEN) == 8
+
         p = start(False)
-        expect(job + " done 0")
-        send("/job log " + job)
-        expect("JOB_FINISHED")
-        send("/ctx raw " + log_id)
-        expect("Raw · " + log_id)
-        p.send("G")
-        expect("Compiling fixture file number 300")
-        p.send("q")
-        time.sleep(.5)
-        send("check after resume")
-        expect("SYNTHETIC_REPLY_" + str(int(checkpoint.rsplit("_", 1)[1]) + 1))
-        assert checkpoint in str(SEEN[-1]) and "PIN_A_ONLY" in str(SEEN[-1])
-        assert "first A context" not in str(SEEN[-1]) and "LOCAL_RECORD_ONLY" not in str(SEEN)
-        sessions = list((home/".pi/rw").glob("mma-*/sessions/*.jsonl"))
-        assert len(sessions) == 1 and "HIDDEN_RAW_MIDDLE" in sessions[0].read_text()
-        assert '"type":"compaction"' in sessions[0].read_text()
-        print("OK request payloads, recorded raw output, checkpoint and resumed pins", flush=True)
+        expect("SSH api · loopA")
+        send("resume default workspace")
+        expect("SYNTHETIC_REPLY_9")
+        payload = str(SEEN[-1]["messages"])
+        assert "second A context" in payload and "second B context" not in payload
         send("/quit")
         p.expect(pexpect.EOF)
-        print("PASS", mode)
+        p.close()
+        state = home/".pi/rw"
+        assert not list(state.glob("launch-*"))
+        assert len(list(state.glob("*/sessions/*.jsonl"))) == 2
+
+        p = start(True)
+        expect("SSH api · loopA")
+        send("fresh A context")
+        expect("SYNTHETIC_REPLY_10")
+        payload = str(SEEN[-1]["messages"])
+        assert "UPDATED_RULE_A" in payload and "fresh A context" in payload
+        assert "second A context" not in payload and "first B context" not in payload
+        send("/quit")
+        p.expect(pexpect.EOF)
+        print("PASS", mode, "A -> B -> A -> B, resume, --new")
     finally:
         p.close(force=True)
         if config["multiplex"]:
