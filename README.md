@@ -5,7 +5,7 @@
 | 扩展 | 功能 | 常用命令 |
 | --- | --- | --- |
 | [pi-exit](./pi-exit/) | 正常退出 Pi | `/exit` |
-| [pi-recall](./pi-recall/) | 搜索当前会话的消息和工具结果 | `/recall` |
+| [pi-recall](./pi-recall/) | 全屏搜索并回看当前会话的消息和工具结果 | `/recall` |
 | [pi-remote-workspace](./pi-remote-workspace/) | 通过 SSH 开发，切换工作区或新建会话 | `/ws`、`/ws --new` |
 | [pi-obsidian](./pi-obsidian/) | 保存到本地 Obsidian，默认[推荐目录并确认](./pi-obsidian/README.md#选择保存目录) | `/obsidian`、`/obsidian --summary`、`/obsidian --to 目录` |
 
