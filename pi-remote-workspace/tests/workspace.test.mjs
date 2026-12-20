@@ -259,7 +259,7 @@ test("--resume switches context before delegating session choice to Pi", async (
   assert.deepEqual(remote.changes, [[saved(b)]]);
   assert.match(remote.notices.at(-1), /\/resume/);
   const current = instance([saved(a)]);
-  await current.ws("A --resume");
+  await current.ws("--resume");
   assert.deepEqual(current.changes, []);
   assert.match(current.notices.at(-1), /\/resume/);
   assert.equal(current.commands.ws.getArgumentCompletions("A --r")[0].value, "A --resume");

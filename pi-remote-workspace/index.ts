@@ -258,7 +258,7 @@ export default function register(pi: ExtensionAPI) {
           return ctx.ui.notify("Usage: /ws [name|local] [--resume|--new]", "warning");
         const fresh = mode === "new";
         const resumeWithPi = mode === "resume";
-        const here = fresh && !parts.length;
+        const here = (fresh || resumeWithPi) && !parts.length;
         const requested = here ? current?.name ?? "local" : parts[0];
         const targets = requested === "local" ? {} : config();
         const name = requested || await ctx.ui.select("Workspace · " + (current?.name ?? "local"),
