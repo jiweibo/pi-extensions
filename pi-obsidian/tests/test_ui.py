@@ -60,6 +60,7 @@ def run(d, port, args):
     for _ in range(2):
         subprocess.run(["sh", "install.sh", *names], cwd=ROOT, env=env, check=True, capture_output=True)
     assert (agent/"extensions/pi-obsidian/index.ts").read_bytes() == (ROOT/"pi-obsidian/index.ts").read_bytes()
+    assert not (agent/"obsidian.json").exists()
     if args.ssh:
         ssh = d/"bin/ssh"
         ssh.write_text("#!/bin/sh\nexec " + shlex.quote(shutil.which("ssh")) +
