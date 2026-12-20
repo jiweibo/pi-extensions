@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { posix } from "node:path";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as pathJoin, posix } from "node:path";
 
 type Target = { host: string; root: string };
 export type Config = Record<string, Target>;
@@ -28,22 +29,72 @@ export function workspace(config: Config, name: string): Workspace {
 }
 
 // OpenSSH owns identities, ports, jump hosts and connection sharing.
-export function sshArgs(w: Workspace) {
-  return ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
+export function sshArgs(w: Workspace, batchMode = true) {
+  return ["-T", "-oBatchMode=" + (batchMode ? "yes" : "no"), "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
     "-oForwardAgent=no", "-oForwardX11=no", "-oConnectTimeout=8", "-oServerAliveInterval=15",
     "-oServerAliveCountMax=3", "--", w.host];
 }
 
 // Only the fixed worker is passed as a command. All variable input travels over stdin.
-type CallOptions = { signal?: AbortSignal; timeout?: number; onData?: (b: Buffer) => void };
+type CallOptions = { signal?: AbortSignal; timeout?: number; onData?: (b: Buffer) => void; password?: string };
 type Operation = "probe" | "shell" | "ls" | "read" | "write";
+
+export type SshAuthCheck = "ready" | "password";
+
+export function passwordAuthRequired(stderr: string) {
+  if (/permission denied,?\s*please try again/i.test(stderr)) return true;
+  const methods = /permission denied\s*\(([^)]*)\)/i.exec(stderr)?.[1] ?? "";
+  return methods.split(",").some(method => /password|keyboard-interactive/i.test(method));
+}
+
+function askpass(password: string) {
+  const dir = mkdtempSync(pathJoin(tmpdir(), "pi-remote-askpass-"));
+  const path = pathJoin(dir, "askpass");
+  writeFileSync(path, "#!/bin/sh\nprintf '%s' \"$PI_REMOTE_SSH_PASSWORD\"\n", { mode: 0o700 });
+  chmodSync(path, 0o700);
+  return {
+    path,
+    env: { ...process.env, DISPLAY: process.env.DISPLAY || "pi-remote-workspace", SSH_ASKPASS: path,
+      SSH_ASKPASS_REQUIRE: "force", PI_REMOTE_SSH_PASSWORD: password },
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+/** Check authentication before starting the remote worker. A password is never sent as a CLI argument. */
+export function checkSsh(w: Workspace, password?: string): Promise<SshAuthCheck> {
+  const helper = password === undefined ? undefined : askpass(password);
+  return new Promise((ok, fail) => {
+    let stderr = "";
+    let settled = false;
+    const child = spawn("ssh", [...sshArgs(w, password === undefined), "true"], {
+      stdio: ["ignore", "ignore", "pipe"], env: helper?.env,
+    });
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      helper?.cleanup();
+      fn();
+    };
+    child.on("error", error => finish(() => fail(error)));
+    child.stderr.on("data", (b: Buffer) => { stderr = (stderr + b.toString()).slice(-1800); });
+    child.on("close", code => finish(() => {
+      if (code === 0) return ok("ready");
+      if (password === undefined && passwordAuthRequired(stderr)) return ok("password");
+      fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
+    }));
+  });
+}
+
 export function request(w: Workspace, op: Operation, data: Record<string, unknown> = {}, opts: CallOptions = {}): Promise<any> {
   const payload = JSON.stringify({ op, data, root: w.root });
   return new Promise((ok, fail) => {
     opts.signal?.throwIfAborted();
+    const helper = opts.password === undefined ? undefined : askpass(opts.password);
     const worker = readFileSync(new URL("./worker.py", import.meta.url), "utf8");
     const program = "python3 -I -c '" + worker.replaceAll("'", "'\\''") + "'";
-    const child = spawn("ssh", [...sshArgs(w), program], { stdio: "pipe" });
+    const child = spawn("ssh", [...sshArgs(w, opts.password === undefined), program], {
+      stdio: "pipe", env: helper?.env,
+    });
     const streaming = op === "shell";
     const chunks: Buffer[] = [];
     let stderr = "", size = 0, failure: Error | undefined;
@@ -66,6 +117,7 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
     child.on("close", code => {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", abort);
+      helper?.cleanup();
       if (failure) return fail(failure);
       if (streaming) return ok({ exitCode: code });
       if (code !== 0) return fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
