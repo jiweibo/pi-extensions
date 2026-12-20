@@ -11,7 +11,7 @@
 ```bash
 (
   set -eu
-  ref=5cc9e3d3d0cdd5175a15db6643c5c240333ad750
+  ref=fc4eb45259fbb94c3b73f5df6e137135b3b7c38c
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
