@@ -53,6 +53,20 @@ ssh -o BatchMode=yes dev-server 'command -v python3 && command -v bash && cd /wo
 
 `host` 可填 SSH 别名或 `user@host`。`root` 必须是已有的远端项目绝对路径，不能是 `/`。工作区名称可用英文字母、数字、下划线、点和连字符，首字符须为字母、数字或下划线。`local` 保留给本地。未配置时可以正常使用本地 Pi。
 
+### SSH 密码与认证
+
+进入远程工作区前，扩展会先用 `BatchMode=yes` 检查密钥、SSH agent 和主机连接。如果 SSH 返回需要 `password` 或 `keyboard-interactive`，Pi 会在切换会话前打开密码输入框。输入内容以掩码显示，不会写入 `workspaces.json`、Pi 会话或远端项目，只在当前 Pi 进程内缓存，直到退出或重新加载扩展。密码错误最多重新输入三次。
+
+推荐优先使用 SSH key 和 agent。这样可以避免每次启动 Pi 输入密码，也能把私钥口令交给系统钥匙串或 agent 管理。
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
+ssh-add ~/.ssh/id_ed25519
+ssh dev-server 'true'
+```
+
+不要把 SSH 密码写入 `workspaces.json`，也不要在 `host` 中拼接密码。扩展不会使用 `sshpass`，密码通过临时 `SSH_ASKPASS` 交给 OpenSSH，临时文件在认证进程结束后删除。
+
 ## 日常使用
 
 从常用的本地目录运行 `pi`。在 Pi 里逐行操作，等状态栏出现 `SSH vllm · dev-server` 后，再执行远程命令。
