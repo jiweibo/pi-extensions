@@ -121,6 +121,18 @@ test("requires Obsidian CLI and gives setup guidance when it is unavailable", as
     /安装并启用 Obsidian CLI.*obsidian-markdown skill/);
 });
 
+test("does not fall back to OBSIDIAN_VAULT when the CLI is unavailable", async () => {
+  const previous = process.env.OBSIDIAN_VAULT;
+  process.env.OBSIDIAN_VAULT = tmp;
+  try {
+    await assert.rejects(() => discoverVault(async () => { throw Error("CLI unavailable"); }),
+      /安装并启用 Obsidian CLI/);
+  } finally {
+    if (previous === undefined) delete process.env.OBSIDIAN_VAULT;
+    else process.env.OBSIDIAN_VAULT = previous;
+  }
+});
+
 test("last answer preserves Markdown, exclusive creation never overwrites even a symlink", async () => {
   const body = "# 笔记\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n| x |\n|---|\n| y |\n";
   const f = fixture([user("secret question"),reply(body)]);
