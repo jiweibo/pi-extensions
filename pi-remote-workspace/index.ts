@@ -152,6 +152,7 @@ async function connectWorkspace(
   if (auth === "password") {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (password === undefined) {
+        ctx.ui.notify("检测到 SSH 需要密码，请输入。", "info");
         password = await passwordInput(ctx, w.host);
         if (password === undefined) throw Error("SSH 需要密码，已取消连接。");
       }
