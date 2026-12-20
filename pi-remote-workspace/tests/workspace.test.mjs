@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { loadConfig, workspace, request, sshArgs } from "../transport.ts";
+import { checkSsh, loadConfig, passwordAuthRequired, workspace, request, sshArgs } from "../transport.ts";
 import register, { completion, remotePath, remoteTools } from "../index.ts";
 
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-workspace-")));
@@ -27,7 +27,12 @@ const a = workspace(loadConfig(file), "A");
 const b = workspace(projects, "B");
 const writeExe = (name, data) => writeFileSync(join(tmp,name), "#!/bin/bash\n" + data, {mode:0o700});
 // Intercept the executable, not the worker. No system credentials or network are used.
-writeExe("ssh", 'echo request >> "$HOME/requests"\n[[ "${@: -2:1}" == offline ]] && exit 255\nexec /bin/bash -c "${!#}"\n');
+writeExe("ssh", 'echo request >> "$HOME/requests"\n' +
+  'if [[ "$SSH_TEST_MODE" == password ]]; then\n' +
+  '  [[ "$*" == *"-oBatchMode=yes"* ]] && { echo "Permission denied (publickey,password)." >&2; exit 255; }\n' +
+  '  [[ "$($SSH_ASKPASS Password:)" == correct ]] && exit 0\n' +
+  '  echo "Permission denied (publickey,password)." >&2; exit 255\n' +
+  'fi\n[[ "${@: -2:1}" == offline ]] && exit 255\nexec /bin/bash -c "${!#}"\n');
 const tools = {};
 const bash = remoteTools({registerTool: t => { tools[t.name] = t; }}, a);
 const invoke = (name,args) => tools[name].execute("example",args);
@@ -50,6 +55,25 @@ test("OpenSSH owns connection sharing and checks known hosts in batch mode", () 
   assert.deepEqual(args.slice(-2), ["--","dev-a"]);
   assert.ok(args.includes("-oStrictHostKeyChecking=yes") && args.includes("-oBatchMode=yes"));
   assert.ok(!args.some(arg=>arg.includes("Control") || arg === "-F"));
+});
+test("detects password authentication without prompting for key-only failures", () => {
+  assert.equal(passwordAuthRequired("Permission denied (publickey,password)."), true);
+  assert.equal(passwordAuthRequired("Permission denied (publickey,keyboard-interactive)."), true);
+  assert.equal(passwordAuthRequired("Permission denied (publickey)."), false);
+  assert.equal(passwordAuthRequired("Permission denied, please try again."), true);
+  assert.ok(sshArgs(a, false).includes("-oBatchMode=no"));
+});
+test("uses SSH_ASKPASS for a password check without putting the password in argv", async () => {
+  const previous = process.env.SSH_TEST_MODE;
+  process.env.SSH_TEST_MODE = "password";
+  try {
+    assert.equal(await checkSsh(a), "password");
+    assert.equal(await checkSsh(a, "correct"), "ready");
+    await assert.rejects(checkSsh(a, "wrong"), /Permission denied/);
+  } finally {
+    if (previous === undefined) delete process.env.SSH_TEST_MODE;
+    else process.env.SSH_TEST_MODE = previous;
+  }
 });
 test("AGENTS.md takes precedence and agents.md is the fallback", async () => {
   const w = { ...a, root: mkdtempSync(join(tmp, "rules-")) };
