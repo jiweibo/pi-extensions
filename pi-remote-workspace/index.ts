@@ -275,8 +275,12 @@ export default function register(pi: ExtensionAPI) {
             return;
           }
           if (!ctx.isIdle()) return;
-          await ctx.newSession({ async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); } });
-          ctx.ui.notify("工作区已切换。现在执行 /resume，用 Pi 原生选择历史会话。", "info");
+          await ctx.newSession({
+            async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); },
+            async withSession(next) {
+              next.ui.notify("工作区已切换。现在执行 /resume，用 Pi 原生选择历史会话。", "info");
+            },
+          });
           return;
         }
         const sessions = fresh ? [] : await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());

@@ -216,10 +216,11 @@ function instance(entries = []) {
     sessionManager: {getEntries:()=>entries, getSessionDir:()=>dir},
     ui: { setStatus:(n,v)=>status.push(v), notify:msg=>notices.push(msg), addAutocompleteProvider() {},
       select:async (_,names) => { assert.deepEqual(names,["local","A","B","down"]); return "B"; } },
-    newSession:async ({setup})=>{
+    newSession:async ({setup,withSession})=>{
       const added = [];
       await setup({appendCustomEntry:(customType,data)=>added.push({type:"custom",customType,data})});
       changes.push(added);
+      await withSession?.(ctx);
     },
     switchSession:async path=>changes.push(path),
   };
