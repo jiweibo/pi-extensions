@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { checkSsh, loadConfig, passwordAuthRequired, workspace, request, sshArgs } from "../transport.ts";
+import { checkSsh, loadConfig, passwordAuthRequired, workspace, request, sshArgs, remoteWorkerCommand } from "../transport.ts";
 import register, { completion, remotePath, remoteTools } from "../index.ts";
 
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-workspace-")));
@@ -32,7 +32,12 @@ writeExe("ssh", 'echo request >> "$HOME/requests"\n' +
   '  [[ "$*" == *"-oBatchMode=yes"* ]] && { echo "Permission denied (publickey,password)." >&2; exit 255; }\n' +
   '  [[ "$($SSH_ASKPASS Password:)" == correct ]] && exit 0\n' +
   '  echo "Permission denied (publickey,password)." >&2; exit 255\n' +
-  'fi\n[[ "${@: -2:1}" == offline ]] && exit 255\nexec /bin/bash -c "${!#}"\n');
+  'fi\n[[ "${@: -2:1}" == offline ]] && exit 255\n' +
+  'if [[ "$SSH_TEST_MODE" == python-fallback ]]; then\n' +
+  '  command="${!#}"\n' +
+  '  command="${command//command -v python3/false}"\n' +
+  '  exec /bin/bash -c "$command"\n' +
+  'fi\nexec /bin/bash -c "${!#}"\n');
 const tools = {};
 const bash = remoteTools({registerTool: t => { tools[t.name] = t; }}, a);
 const invoke = (name,args) => tools[name].execute("example",args);
@@ -62,6 +67,21 @@ test("detects password authentication without prompting for key-only failures", 
   assert.equal(passwordAuthRequired("Permission denied (publickey)."), false);
   assert.equal(passwordAuthRequired("Permission denied, please try again."), true);
   assert.ok(sshArgs(a, false).includes("-oBatchMode=no"));
+});
+test("selects python when python3 is unavailable and reports a clear missing-runtime command", async () => {
+  const worker = "print(\"ok\")";
+  const program = remoteWorkerCommand(worker);
+  assert.match(program, /command -v python3/);
+  assert.match(program, /command -v python/);
+  assert.match(program, /Python 3 is required/);
+  const previous = process.env.SSH_TEST_MODE;
+  process.env.SSH_TEST_MODE = "python-fallback";
+  try {
+    assert.deepEqual(await request(a, "probe"), { agents: null, memory: null });
+  } finally {
+    if (previous === undefined) delete process.env.SSH_TEST_MODE;
+    else process.env.SSH_TEST_MODE = previous;
+  }
 });
 test("uses SSH_ASKPASS for a password check without putting the password in argv", async () => {
   const previous = process.env.SSH_TEST_MODE;

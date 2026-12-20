@@ -36,12 +36,12 @@ sh install.sh pi-remote-workspace
 
 ## 配置
 
-先在 `~/.ssh/config` 设置 SSH 别名、端口、身份文件、跳板机或连接复用。手动连接一次，核对主机密钥，并确认可以免交互执行命令。
+先在 `~/.ssh/config` 设置 SSH 别名、端口、身份文件、跳板机或连接复用。手动连接一次，核对主机密钥，并确认可以免交互执行命令。远端需要 Bash 和 Python 3。扩展优先使用 `python3`，找不到时会检查 `python` 是否为 Python 3。
 
 ```bash
 ssh dev-server
 # 退出 SSH 后在本机验证
-ssh -o BatchMode=yes dev-server 'command -v python3 && command -v bash && cd /workspace/vllm && pwd'
+ssh -o BatchMode=yes dev-server 'command -v python3 || python -c \"import sys; raise SystemExit(sys.version_info[0] != 3)\"; command -v bash; cd /workspace/vllm; pwd'
 ```
 
 在本机创建 `~/.pi/agent/workspaces.json`，将示例中的主机和目录换成你的实际值。使用自定义 Pi agent 目录时，将配置放在该目录下。
@@ -131,7 +131,7 @@ flowchart TD
 Pi 按本地启动目录保存历史。扩展在远程会话中记录工作区名、主机和目录，三项都相同才恢复该对话。Pi 原生管理历史、分支和压缩。刚切换但还没发送对话消息时，Pi 可能尚未保存新会话，`pi -c` 会继续上一份已保存的会话。`/ws` 需要支持持久化的交互终端，请在空闲时切换。
 
 - **本地**会话使用原有工具。直接运行 `pi` 或使用 `/new` 新建无工作区标记的会话，默认在本地操作。
-- **远程**会话的 `read`、`write`、`edit`、`bash`、`!` 和 `@` 路径补全指向远端。文件工具限制在项目内，Shell 具有该 SSH 账户的权限。每次命令启动独立 Bash，`cd` 和 `export` 只影响当前命令。
+- **远程**会话的 `read`、`write`、`edit`、`bash`、`!` 和 `@` 路径补全指向远端。文件工具限制在项目内，Shell 具有该 SSH 账户的权限。每次命令启动独立 Bash，`cd` 和 `export` 只影响当前命令。若提示 `python3: command not found`，请安装远端 Python 3，或确保 `python` 命令指向 Python 3。扩展会在更新后自动回退到 `python`，没有 Python 3 时会给出安装提示。
 - **连接失败**时，远程操作不会自动改在本机执行。恢复会话时如出现 `SSH unavailable`，请检查连接和配置后执行 `/reload`，或用 `/ws local` 返回本地。若配置中原主机或目录已改变，`/ws --new` 会停止。核对新目标后，显式使用 `/ws 名称 --new`。
 - **扩展边界**。Pi 进程和其他扩展仍在本地运行。请勿同时加载其他接管相同工具或 `!` 的扩展。远端项目规则、代码和命令输出可能发送给所选模型服务，只连接可信项目。
 

@@ -85,13 +85,23 @@ export function checkSsh(w: Workspace, password?: string): Promise<SshAuthCheck>
   });
 }
 
+export function remoteWorkerCommand(worker: string) {
+  const source = worker.replaceAll("'", "'\\''");
+  return [
+    "if command -v python3 >/dev/null 2>&1; then py=python3;",
+    "elif command -v python >/dev/null 2>&1 && python -c \"import sys; raise SystemExit(sys.version_info[0] != 3)\" >/dev/null 2>&1; then py=python;",
+    "else echo \"pi-remote-workspace: Python 3 is required on the remote host. Install python3 or expose a Python 3 executable as python.\" >&2; exit 127; fi;",
+    `exec \"$py\" -I -c '${source}'`,
+  ].join(" ");
+}
+
 export function request(w: Workspace, op: Operation, data: Record<string, unknown> = {}, opts: CallOptions = {}): Promise<any> {
   const payload = JSON.stringify({ op, data, root: w.root });
   return new Promise((ok, fail) => {
     opts.signal?.throwIfAborted();
     const helper = opts.password === undefined ? undefined : askpass(opts.password);
     const worker = readFileSync(new URL("./worker.py", import.meta.url), "utf8");
-    const program = "python3 -I -c '" + worker.replaceAll("'", "'\\''") + "'";
+    const program = remoteWorkerCommand(worker);
     const child = spawn("ssh", [...sshArgs(w, opts.password === undefined), program], {
       stdio: "pipe", env: helper?.env,
     });
