@@ -6,14 +6,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   createBashTool, createEditTool, createReadTool, createWriteTool,
   getAgentDir, parseSessionEntries, SessionManager,
-  type BashOperations, type ExtensionAPI, type FileEntry,
+  type BashOperations, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteProvider } from "@earendil-works/pi-tui";
-import { loadConfig, request, workspace, type Workspace } from "./transport.ts";
+import { Input, renderFakeCursor, type AutocompleteProvider } from "@earendil-works/pi-tui";
+import { checkSsh, loadConfig, request, workspace, type Workspace } from "./transport.ts";
 
 const marker = "pi-remote-workspace";
 const toolNames = ["read", "write", "edit", "bash"];
 const config = () => loadConfig(join(getAgentDir(), "workspaces.json"));
+const passwordCache = new Map<string, string>();
 
 export function remotePath(w: Workspace, path: string) {
   const relative = posix.relative(w.root, path);
@@ -21,15 +22,19 @@ export function remotePath(w: Workspace, path: string) {
   return relative || ".";
 }
 
-export function remoteTools(pi: ExtensionAPI, w: Workspace) {
+function optionsWithPassword(password?: string, options: Record<string, unknown> = {}) {
+  return password === undefined ? options : { ...options, password };
+}
+
+export function remoteTools(pi: ExtensionAPI, w: Workspace, password?: string) {
   const bash: BashOperations = {
-    exec: (command, _cwd, options) => request(w, "shell", { command }, options),
+    exec: (command, _cwd, options) => request(w, "shell", { command }, optionsWithPassword(password, options)),
   };
   // The worker performs file checks and creates parents in the same call as the I/O.
   const access = async () => {};
-  const readFile = async (p: string) => Buffer.from(await request(w, "read", { path: remotePath(w, p) }), "base64");
+  const readFile = async (p: string) => Buffer.from(await request(w, "read", { path: remotePath(w, p) }, optionsWithPassword(password)), "base64");
   const write = async (p: string, text: string, expected?: string) => {
-    await request(w, "write", { path: remotePath(w, p), text, expected });
+    await request(w, "write", { path: remotePath(w, p), text, expected }, optionsWithPassword(password));
   };
   const read = createReadTool(w.root, { operations: {
     access, readFile, detectImageMimeType: async p => {
@@ -57,7 +62,7 @@ export function remoteTools(pi: ExtensionAPI, w: Workspace) {
   return bash;
 }
 
-export function completion(w: Workspace | undefined, current: AutocompleteProvider): AutocompleteProvider {
+export function completion(w: Workspace | undefined, current: AutocompleteProvider, password?: string): AutocompleteProvider {
   return {
     triggerCharacters: ["@"],
     async getSuggestions(lines, line, col, options) {
@@ -70,7 +75,8 @@ export function completion(w: Workspace | undefined, current: AutocompleteProvid
       if (dir.startsWith("/") || dir.split("/").includes("..")) return null;
       try {
         await delay(120, undefined, { signal: options.signal });
-        const files: string[] = await request(w, "ls", { path: dir || ".", prefix }, { signal: options.signal, timeout: 6 });
+        const files: string[] = await request(w, "ls", { path: dir || ".", prefix },
+          optionsWithPassword(password, { signal: options.signal, timeout: 6 }));
         const items = files.filter(f => !f.includes('"')).map(f => {
           const path = dir + f;
           const quote = /\s/.test(path);
@@ -98,6 +104,73 @@ function same(a?: Workspace, b?: Workspace) {
   return a?.name === b?.name && a?.host === b?.host && a?.root === b?.root;
 }
 
+async function passwordInput(ctx: ExtensionContext, host: string) {
+  if (ctx.mode !== "tui") return ctx.ui.input("SSH password · " + host, undefined, { blockedKind: "auth" });
+  return ctx.ui.custom<string | undefined>((tui, theme, _keys, done) => {
+    const input = new Input();
+    let finished = false;
+    const finish = (value: string | undefined) => {
+      if (finished) return;
+      finished = true;
+      done(value);
+    };
+    input.onSubmit = value => finish(value);
+    input.onEscape = () => finish(undefined);
+    return {
+      focused: true,
+      render: (width: number) => {
+        const mask = "•".repeat(Array.from(input.getValue()).length);
+        const line = ("  " + mask + renderFakeCursor(" ")).slice(0, Math.max(1, width));
+        return [
+          theme.fg("accent", "SSH password · " + host),
+          "",
+          line,
+          "",
+          theme.fg("dim", "Enter 提交 · Esc 取消 · 密码只保存在当前 Pi 进程内"),
+        ];
+      },
+      handleInput: (data: string) => {
+        input.handleInput(data);
+        tui.requestRender();
+      },
+      invalidate: () => {},
+      dispose: () => { input.onSubmit = undefined; input.onEscape = undefined; },
+    };
+  }, { blocked: { kind: "auth", message: "等待 SSH 密码" } });
+}
+
+function passwordKey(w: Workspace) {
+  return w.host + "\0" + w.root;
+}
+
+async function connectWorkspace(
+  w: Workspace, ctx: ExtensionContext, passwords: Map<string, string>,
+) {
+  const key = passwordKey(w);
+  let password = passwords.get(key);
+  let auth = await checkSsh(w);
+  if (auth === "password") {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (password === undefined) {
+        password = await passwordInput(ctx, w.host);
+        if (password === undefined) throw Error("SSH 需要密码，已取消连接。");
+      }
+      auth = await checkSsh(w, password);
+      if (auth === "ready") {
+        passwords.set(key, password);
+        break;
+      }
+      passwords.delete(key);
+      password = undefined;
+      if (attempt < 2) ctx.ui.notify("SSH 密码错误，请重新输入。", "warning");
+    }
+    if (auth !== "ready") throw Error("SSH 密码验证失败，请检查密码或改用 SSH key/ssh-agent。");
+  }
+  const probe = await request(w, "probe", {}, optionsWithPassword(password));
+  return { ...probe, password } as { agents: { name: string; content: string } | null;
+    memory: string | null; warning?: string; password?: string };
+}
+
 export default function register(pi: ExtensionAPI) {
   // Pi instantiates the extension again on session replacement and reload.
   pi.on("session_start", async (_, ctx) => {
@@ -123,8 +196,8 @@ export default function register(pi: ExtensionAPI) {
       // Only a locally configured destination may be contacted, never a host from a session file.
       const w = workspace(config(), saved.name);
       if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
-      const { agents, memory, warning } = await request(w, "probe");
-      const operations = remoteTools(pi, w);
+      const { agents, memory, warning, password } = await connectWorkspace(w, ctx, passwordCache);
+      const operations = remoteTools(pi, w, password);
       pi.setActiveTools(toolNames);
       pi.on("before_agent_start", event => {
         const prompt = event.systemPromptOptions;
@@ -139,7 +212,7 @@ export default function register(pi: ExtensionAPI) {
       });
       if (ctx.mode === "tui") {
         ctx.ui.setStatus("workspace", "SSH " + w.name + " · " + w.host);
-        ctx.ui.addAutocompleteProvider(current => completion(w, current));
+        ctx.ui.addAutocompleteProvider(current => completion(w, current, password));
         if (warning) ctx.ui.notify(warning, "warning");
       }
       bash = operations;
@@ -189,7 +262,7 @@ export default function register(pi: ExtensionAPI) {
         if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
         if (!fresh && same(dest, current)) return;
         // Preflight before leaving the current session, including when restoring an existing one.
-        if (dest) await request(dest, "probe");
+        if (dest) await connectWorkspace(dest, ctx, passwordCache);
         const sessions = fresh ? [] : await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
         for (const session of sessions) {
           if (session.cwd !== ctx.cwd) continue;
