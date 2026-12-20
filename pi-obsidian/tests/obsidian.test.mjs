@@ -8,11 +8,15 @@ import register, { dialogue, discoverVault, parseObsidianCliState } from "../ind
 
 const tmp = mkdtempSync(join(tmpdir(), "pi-obsidian-"));
 const old = process.env.PI_CODING_AGENT_DIR;
+const oldCli = process.env.OBSIDIAN_CLI;
 process.env.PI_CODING_AGENT_DIR = tmp;
+process.env.OBSIDIAN_CLI = join(tmp, "missing-obsidian-cli");
 initTheme("dark");
 after(() => {
   if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = old;
+  if (oldCli === undefined) delete process.env.OBSIDIAN_CLI;
+  else process.env.OBSIDIAN_CLI = oldCli;
   rmSync(tmp, { recursive: true, force: true });
 });
 

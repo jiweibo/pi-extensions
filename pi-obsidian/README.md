@@ -34,6 +34,8 @@
 ```bash
 export OBSIDIAN_VAULT="$HOME/Documents/My Vault"
 export OBSIDIAN_FOLDER="Pi"  # 可选，省略时读取 Obsidian 的 app.json，仍没有时使用 Pi
+# 如果 obsidian 不在 PATH，可指定 CLI 可执行文件
+# export OBSIDIAN_CLI="$HOME/.local/bin/obsidian"
 ```
 
 发现顺序是当前活动 Vault 的 CLI、`OBSIDIAN_VAULT`、当前目录向上查找 `.obsidian`，最后才读取已有的 `obsidian.json`。环境变量和兼容文件都不需要提交到项目。CLI 不可用且找不到这些回退来源时，扩展会给出明确错误，不会写入其他目录。
