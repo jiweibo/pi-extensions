@@ -41,7 +41,7 @@ sh install.sh pi-remote-workspace
 ```bash
 ssh dev-server
 # 退出 SSH 后在本机验证
-ssh -o BatchMode=yes dev-server 'command -v python3 || python -c \"import sys; raise SystemExit(sys.version_info[0] != 3)\"; command -v bash; cd /workspace/vllm; pwd'
+ssh -o BatchMode=yes dev-server 'if command -v python3 >/dev/null 2>&1; then command -v python3; elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(sys.version_info[0] != 3)" >/dev/null 2>&1; then command -v python; else echo "Python 3 is required" >&2; exit 1; fi; command -v bash; cd /workspace/vllm; pwd'
 ```
 
 在本机创建 `~/.pi/agent/workspaces.json`，将示例中的主机和目录换成你的实际值。使用自定义 Pi agent 目录时，将配置放在该目录下。
