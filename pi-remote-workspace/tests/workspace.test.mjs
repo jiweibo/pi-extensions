@@ -33,9 +33,10 @@ writeExe("ssh", 'echo request >> "$HOME/requests"\n' +
   '  [[ "$($SSH_ASKPASS Password:)" == correct ]] && exit 0\n' +
   '  echo "Permission denied (publickey,password)." >&2; exit 255\n' +
   'fi\n[[ "${@: -2:1}" == offline ]] && exit 255\n' +
-  'if [[ "$SSH_TEST_MODE" == python-fallback ]]; then\n' +
+  'if [[ "$SSH_TEST_MODE" == python-fallback || "$SSH_TEST_MODE" == no-python ]]; then\n' +
   '  command="${!#}"\n' +
   '  command="${command//command -v python3/false}"\n' +
+  '  [[ "$SSH_TEST_MODE" == no-python ]] && command="${command//command -v python/false}"\n' +
   '  exec /bin/bash -c "$command"\n' +
   'fi\nexec /bin/bash -c "${!#}"\n');
 const tools = {};
@@ -68,7 +69,7 @@ test("detects password authentication without prompting for key-only failures", 
   assert.equal(passwordAuthRequired("Permission denied, please try again."), true);
   assert.ok(sshArgs(a, false).includes("-oBatchMode=no"));
 });
-test("selects python when python3 is unavailable and reports a clear missing-runtime command", async () => {
+test("falls back to python when python3 is unavailable and reports a clear missing-runtime error", async () => {
   const worker = "print(\"ok\")";
   const program = remoteWorkerCommand(worker);
   assert.match(program, /command -v python3/);
@@ -78,6 +79,8 @@ test("selects python when python3 is unavailable and reports a clear missing-run
   process.env.SSH_TEST_MODE = "python-fallback";
   try {
     assert.deepEqual(await request(a, "probe"), { agents: null, memory: null });
+    process.env.SSH_TEST_MODE = "no-python";
+    await assert.rejects(request(a, "probe"), /Python 3 is required on the remote host/);
   } finally {
     if (previous === undefined) delete process.env.SSH_TEST_MODE;
     else process.env.SSH_TEST_MODE = previous;
