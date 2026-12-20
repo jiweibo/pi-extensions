@@ -1,6 +1,6 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { initTheme } from "@earendil-works/pi-coding-agent";
@@ -9,18 +9,27 @@ import register, { dialogue, discoverVault, parseObsidianCliState } from "../ind
 const tmp = mkdtempSync(join(tmpdir(), "pi-obsidian-"));
 const old = process.env.PI_CODING_AGENT_DIR;
 const oldCli = process.env.OBSIDIAN_CLI;
+const oldTestVault = process.env.PI_TEST_VAULT;
+const oldTestFolder = process.env.PI_TEST_FOLDER;
+const cli = join(tmp, "obsidian-cli");
+writeFileSync(cli, '#!/bin/sh\nprintf \'{"path":"%s","newFileLocation":"folder","newFileFolderPath":"%s"}\\n\' "$PI_TEST_VAULT" "$PI_TEST_FOLDER"\n');
+chmodSync(cli, 0o700);
 process.env.PI_CODING_AGENT_DIR = tmp;
-process.env.OBSIDIAN_CLI = join(tmp, "missing-obsidian-cli");
+process.env.OBSIDIAN_CLI = cli;
 initTheme("dark");
 after(() => {
   if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = old;
   if (oldCli === undefined) delete process.env.OBSIDIAN_CLI;
   else process.env.OBSIDIAN_CLI = oldCli;
+  if (oldTestVault === undefined) delete process.env.PI_TEST_VAULT;
+  else process.env.PI_TEST_VAULT = oldTestVault;
+  if (oldTestFolder === undefined) delete process.env.PI_TEST_FOLDER;
+  else process.env.PI_TEST_FOLDER = oldTestFolder;
   rmSync(tmp, { recursive: true, force: true });
 });
 
-const config = join(tmp, "obsidian.json"), guide = join(tmp, "SKILL.md");
+const guide = join(tmp, "SKILL.md");
 writeFileSync(guide, "---\nname: obsidian-markdown\n---\nTEST_FORMAT_GUIDE");
 const text = text => ({ type: "text", text });
 const user = content => ({ type: "message", id: "q", message: { role: "user", content } });
@@ -31,7 +40,8 @@ const read = file => readFileSync(file, "utf8");
 
 function fixture(branch = [user("Question"), reply("Result")], markers = []) {
   const vault = mkdtempSync(join(tmp, "Vault with spaces "));
-  writeFileSync(config, JSON.stringify({ vault }));
+  process.env.PI_TEST_VAULT = vault;
+  process.env.PI_TEST_FOLDER = "Pi";
   const notices = [], requests = [], menus = [], events = {};
   const skill = { name: "skill:obsidian-markdown", source: "skill", sourceInfo: { path: guide, scope: "user" } };
   let command;
@@ -100,27 +110,15 @@ test("parses the JSON result emitted by Obsidian eval", () => {
 
 test("uses the active Vault returned by the CLI without obsidian.json", async () => {
   const vault = mkdtempSync(join(tmp, "CLI Vault "));
-  const found = await discoverVault(join(tmp, "missing-agent"), tmp, async () => JSON.stringify({
+  const found = await discoverVault(async () => JSON.stringify({
     path: vault, newFileLocation: "folder", newFileFolderPath: "技术/记录",
   }));
-  assert.deepEqual(found, { root: vault, folder: "技术/记录", source: "cli" });
+  assert.deepEqual(found, { root: vault, folder: "技术/记录" });
 });
 
-test("uses OBSIDIAN_VAULT as a headless fallback and does not require a config file", async () => {
-  const vault = mkdtempSync(join(tmp, "Env Vault "));
-  const previousVault = process.env.OBSIDIAN_VAULT;
-  const previousFolder = process.env.OBSIDIAN_FOLDER;
-  process.env.OBSIDIAN_VAULT = vault;
-  process.env.OBSIDIAN_FOLDER = "Pi/Headless";
-  try {
-    const found = await discoverVault(join(tmp, "missing-agent"), tmp, async () => { throw Error("CLI unavailable"); });
-    assert.deepEqual(found, { root: vault, folder: "Pi/Headless", source: "env" });
-  } finally {
-    if (previousVault === undefined) delete process.env.OBSIDIAN_VAULT;
-    else process.env.OBSIDIAN_VAULT = previousVault;
-    if (previousFolder === undefined) delete process.env.OBSIDIAN_FOLDER;
-    else process.env.OBSIDIAN_FOLDER = previousFolder;
-  }
+test("requires Obsidian CLI and gives setup guidance when it is unavailable", async () => {
+  await assert.rejects(() => discoverVault(async () => { throw Error("CLI unavailable"); }),
+    /安装并启用 Obsidian CLI.*obsidian-markdown skill/);
 });
 
 test("last answer preserves Markdown, exclusive creation never overwrites even a symlink", async () => {
@@ -141,7 +139,7 @@ test("last answer preserves Markdown, exclusive creation never overwrites even a
 
 test("log is chronological and scoped to the current branch and workspace", async () => {
   const f = fixture([user("first"),reply("second"),user("third")],[remote("vllm")]);
-  writeFileSync(config,JSON.stringify({vault:f.vault,folder:"开发/记录"}));
+  process.env.PI_TEST_FOLDER = "开发/记录";
   await f.run("--log GDN 复盘.md");
   const note = read(join(f.vault,"开发/记录/vllm/GDN 复盘.md"));
   assert.match(note,/workspace: "vllm"/);
@@ -320,7 +318,7 @@ test("titles are filenames, including long UTF-8 titles and attempted directory 
 test("unsafe paths and malformed workspace markers cannot escape the Vault", async () => {
   const f = fixture();
   for (const folder of ["../out","notes/../../out","/tmp",".obsidian","hidden/.sync","bad\\dir"]) {
-    writeFileSync(config,JSON.stringify({vault:f.vault,folder}));
+    process.env.PI_TEST_FOLDER = folder;
     await f.run();
     assert.equal(f.notices.at(-1).level,"error");
   }

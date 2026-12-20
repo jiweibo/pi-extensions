@@ -4,7 +4,7 @@
 
 ## 安装
 
-在存放 Vault 的 Mac 上运行 Pi。扩展只需一个 TypeScript 文件，不需要额外的 Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
+在存放 Vault 的 Mac 上运行 Pi。扩展只需一个 TypeScript 文件，但必须安装并启用 Obsidian CLI，不需要额外的 Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
 
 以下命令安装固定版本 0.3.0，也适用于升级。已有 `index.ts` 时会询问是否覆盖。如果你修改过源码，请先备份。
 
@@ -21,24 +21,26 @@
 ```
 
 - **首次安装**后按下方说明启用 Obsidian CLI。已有仓库源码时，也可以在仓库根目录执行 `sh install.sh pi-obsidian` 安装。脚本会保留内容不同的已有文件并停止。
-- **从 0.1.0 或 0.2.0 升级**时，在覆盖提示中输入 `y`，然后在 Pi 中执行 `/reload`。已有笔记无需迁移，旧的 `obsidian.json` 也会作为最后的兼容回退。旧命令中的 `--auto` 仍然有效，可以省略。如果想保留直接写入的习惯，请加 `--to`，例如 `/obsidian --to Pi/local`。
+- **从 0.1.0 或 0.2.0 升级**时，在覆盖提示中输入 `y`，然后在 Pi 中执行 `/reload`。已有笔记无需迁移，扩展不再读取 `obsidian.json`、环境变量或当前目录推断 Vault。旧命令中的 `--auto` 仍然有效，可以省略。如果想保留直接写入的习惯，请加 `--to`，例如 `/obsidian --to Pi/local`。
 
 ## 配置
 
-扩展优先通过 Obsidian CLI 的 `eval` 命令读取当前活动 Vault。请先在 Obsidian 设置中启用命令行界面，并保持 Obsidian 运行。Pi 会读取 Vault 根目录和 Obsidian 的新建文件位置设置，默认目录会跟随 `newFileLocation` 和 `newFileFolderPath`。
+扩展只通过 Obsidian CLI 的 `eval` 命令读取当前活动 Vault。请完成以下准备：
 
-启动 Pi 后直接执行 `/obsidian` 即可。这个流程不需要创建 `~/.pi/agent/obsidian.json`。
+1. 安装支持 CLI 的 Obsidian 桌面版。
+2. 在 Obsidian 设置中启用命令行界面。
+3. 保持 Obsidian 运行，并在终端确认 `obsidian` 命令可以执行。
+4. 如果需要 `/obsidian --summary`，安装用户级 `obsidian-markdown` skill，并在 Pi 中执行 `/reload`。
 
-如果运行环境没有可用的 CLI，例如服务器或自动化测试，可以使用环境变量提供无交互回退：
+可以用下面的命令快速检查 CLI 是否能返回当前 Vault：
 
 ```bash
-export OBSIDIAN_VAULT="$HOME/Documents/My Vault"
-export OBSIDIAN_FOLDER="Pi"  # 可选，省略时读取 Obsidian 的 app.json，仍没有时使用 Pi
-# 如果 obsidian 不在 PATH，可指定 CLI 可执行文件
-# export OBSIDIAN_CLI="$HOME/.local/bin/obsidian"
+obsidian eval 'code=JSON.stringify({path: app.vault?.adapter?.basePath})'
 ```
 
-发现顺序是当前活动 Vault 的 CLI、`OBSIDIAN_VAULT`、当前目录向上查找 `.obsidian`，最后才读取已有的 `obsidian.json`。环境变量和兼容文件都不需要提交到项目。CLI 不可用且找不到这些回退来源时，扩展会给出明确错误，不会写入其他目录。
+Pi 会从 CLI 读取 Vault 根目录和 Obsidian 的新建文件位置设置，默认目录会跟随 `newFileLocation` 和 `newFileFolderPath`。CLI 不可用、Obsidian 未运行或没有活动 Vault 时，扩展会停止并提醒安装 CLI 和 `obsidian-markdown` skill，不会写入其他目录。
+
+如果 `obsidian` 不在 `PATH`，可以设置 `OBSIDIAN_CLI` 指向可执行文件路径。这个变量只用于定位 CLI，不提供 Vault 配置，也不能替代 Obsidian CLI。
 
 默认目录会在基础目录后加上工作区名，例如 `Pi/local` 或 `Pi/vllm`。显式指定 `--to` 时，路径从 Vault 根目录开始，不再附加默认目录和工作区名。
 

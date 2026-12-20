@@ -5,19 +5,19 @@ import {
   closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { opendir } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse } from "node:path";
+import { isAbsolute, join, parse } from "node:path";
 import { promisify } from "node:util";
 import {
-  BorderedLoader, getAgentDir, parseFrontmatter, parseSkillBlock,
+  BorderedLoader, parseFrontmatter, parseSkillBlock,
   type ExtensionAPI, type ExtensionCommandContext, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
 type Mode = "answer" | "log" | "summary";
 type Turn = { role: "user" | "assistant"; text: string };
-type VaultSettings = { root: string; folder: string; source: "cli" | "env" | "cwd" | "legacy" };
+type VaultSettings = { root: string; folder: string };
 const usage = '/obsidian [--summary|--log] [--to "目录"] [标题]';
 const execFileAsync = promisify(execFile);
+const cliSetupMessage = "未找到可用的 Obsidian CLI 或活动 Vault。请安装并启用 Obsidian CLI，保持 Obsidian 运行；同时安装用户级 obsidian-markdown skill，并在 Pi 中执行 /reload。";
 
 function options(args: string) {
   let mode: Mode = "answer", explicitAuto = false, to: string | undefined;
@@ -88,22 +88,13 @@ function folderParts(folder: unknown) {
 }
 
 function absoluteDirectory(value: unknown) {
-  if (typeof value !== "string" || !(isAbsolute(value) || value.startsWith("~/"))) return undefined;
-  const path = value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
+  if (typeof value !== "string" || !isAbsolute(value)) return undefined;
+  const path = value;
   try {
     const root = realpathSync(path);
     if (root === parse(root).root || !statSync(root).isDirectory()) return undefined;
     return root;
   } catch { return undefined; }
-}
-
-function appFolder(root: string) {
-  try {
-    const app = JSON.parse(readFileSync(join(root, ".obsidian", "app.json"), "utf8"));
-    if (app?.newFileLocation === "folder" && typeof app.newFileFolderPath === "string")
-      return app.newFileFolderPath;
-  } catch { /* Obsidian may not have written app.json yet. */ }
-  return "Pi";
 }
 
 export function parseObsidianCliState(output: string) {
@@ -126,51 +117,23 @@ async function runObsidianCli(code: string) {
   return result.stdout;
 }
 
-export async function discoverVault(
-  agentDir = getAgentDir(), cwd = process.cwd(), runCli: (code: string) => Promise<string> = runObsidianCli,
-): Promise<VaultSettings> {
+export async function discoverVault(runCli: (code: string) => Promise<string> = runObsidianCli): Promise<VaultSettings> {
   const cliCode = 'JSON.stringify({path: app.vault?.adapter?.basePath, ' +
     'newFileLocation: app.vault?.getConfig?.("newFileLocation"), ' +
     'newFileFolderPath: app.vault?.getConfig?.("newFileFolderPath")})';
+  let state;
   try {
-    const state = parseObsidianCliState(await runCli(cliCode));
-    const root = absoluteDirectory(state?.path);
-    if (root) {
-      const cliFolder = state?.newFileLocation === "folder" && typeof state.newFileFolderPath === "string"
-        ? state.newFileFolderPath : appFolder(root);
-      try { folderParts(cliFolder); return { root, folder: cliFolder, source: "cli" }; }
-      catch { return { root, folder: "Pi", source: "cli" }; }
-    }
-  } catch { /* Continue with headless and local fallbacks. */ }
-
-  const envRoot = absoluteDirectory(process.env.OBSIDIAN_VAULT);
-  if (envRoot) {
-    const folder = process.env.OBSIDIAN_FOLDER ?? appFolder(envRoot);
-    try { folderParts(folder); return { root: envRoot, folder, source: "env" }; }
-    catch { throw Error("OBSIDIAN_FOLDER 必须是笔记库内的相对目录。"); }
+    state = parseObsidianCliState(await runCli(cliCode));
+  } catch {
+    throw Error(cliSetupMessage);
   }
-
-  let current = realpathSync(cwd);
-  while (true) {
-    if (statSync(join(current, ".obsidian"), { throwIfNoEntry: false })?.isDirectory())
-      return { root: current, folder: appFolder(current), source: "cwd" };
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-
-  const legacyPath = join(agentDir, "obsidian.json");
-  try {
-    const config = JSON.parse(readFileSync(legacyPath, "utf8"));
-    const root = absoluteDirectory(config?.vault);
-    if (!root) throw Error("vault 必须是本机已有笔记库的绝对路径或 ~/ 路径。");
-    const folder = config?.folder ?? "Pi";
-    folderParts(folder);
-    return { root, folder, source: "legacy" };
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("vault 必须")) throw error;
-  }
-  throw Error("未找到 Obsidian Vault。请启动 Obsidian 并启用 CLI，或设置 OBSIDIAN_VAULT。");
+  const root = absoluteDirectory(state?.path);
+  if (!root) throw Error(cliSetupMessage);
+  const folder = state?.newFileLocation === "folder" && typeof state.newFileFolderPath === "string"
+    ? state.newFileFolderPath : "Pi";
+  try { folderParts(folder); }
+  catch { throw Error("Obsidian CLI 返回的默认目录无效，请检查 Obsidian 的新建文件位置设置。"); }
+  return { root, folder };
 }
 
 async function destination(name: string, to?: string) {

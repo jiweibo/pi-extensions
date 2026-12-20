@@ -54,7 +54,7 @@ def run(d, port, args):
     for folder in [home, local, remote, vault, d/"remote-home", d/"bin"]:
         folder.mkdir()
     env = dict(HOME=str(home), TERM="xterm-256color", LANG="C.UTF-8", PI_OFFLINE="1",
-               OBSIDIAN_CLI=str(d/"missing-obsidian-cli"), OBSIDIAN_VAULT=str(vault),
+               PI_TEST_VAULT=str(vault),
                PATH=os.pathsep.join([str(d/"bin"), os.environ["PATH"]]), NO_PROXY="127.0.0.1")
     names = [] if args.ssh else ["pi-obsidian"]
     for _ in range(2):
@@ -69,6 +69,9 @@ def run(d, port, args):
         (remote/"AGENTS.md").write_text("PRIVATE_REMOTE_RULE")
         (remote/"MEMORY.md").write_text("PRIVATE_REMOTE_MEMORY")
         (agent/"workspaces.json").write_text(json.dumps({"demo": {"host": "loopA", "root": str(remote)}}))
+    obsidian = d/"bin/obsidian"
+    obsidian.write_text("#!/bin/sh\nprintf '{\"path\":\"%s\",\"newFileLocation\":\"folder\",\"newFileFolderPath\":\"Pi\"}\\n' \"$PI_TEST_VAULT\"\n")
+    obsidian.chmod(0o700)
     (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
         "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions",
         "apiKey": "test-only", "models": [{"id": "test"}]}}}))
