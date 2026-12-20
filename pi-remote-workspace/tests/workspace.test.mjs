@@ -69,7 +69,7 @@ test("uses SSH_ASKPASS for a password check without putting the password in argv
   try {
     assert.equal(await checkSsh(a), "password");
     assert.equal(await checkSsh(a, "correct"), "ready");
-    await assert.rejects(checkSsh(a, "wrong"), /Permission denied/);
+    assert.equal(await checkSsh(a, "wrong"), "password");
   } finally {
     if (previous === undefined) delete process.env.SSH_TEST_MODE;
     else process.env.SSH_TEST_MODE = previous;
