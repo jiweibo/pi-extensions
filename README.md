@@ -19,4 +19,4 @@ sh install.sh
 
 默认安装全部扩展到 `~/.pi/agent/extensions/`。如需单独安装，将最后一行改为 `sh install.sh 扩展名`，例如 `sh install.sh pi-remote-workspace`。
 
-安装后启动 `pi` 或执行 `/reload`。远程开发前请先[配置工作区](./pi-remote-workspace/README.md#配置)，保存笔记前请先[启用 Obsidian CLI](./pi-obsidian/README.md#配置)。
+安装后启动 `pi` 或执行 `/reload`。远程开发前请先[配置工作区](./pi-remote-workspace/README.md#配置)，保存笔记时建议[启用 Obsidian CLI](./pi-obsidian/README.md#配置)，也可以按扩展文档使用回退方式。
