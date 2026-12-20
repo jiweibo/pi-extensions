@@ -79,7 +79,7 @@ export function checkSsh(w: Workspace, password?: string): Promise<SshAuthCheck>
     child.stderr.on("data", (b: Buffer) => { stderr = (stderr + b.toString()).slice(-1800); });
     child.on("close", code => finish(() => {
       if (code === 0) return ok("ready");
-      if (password === undefined && passwordAuthRequired(stderr)) return ok("password");
+      if (passwordAuthRequired(stderr)) return ok("password");
       fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
     }));
   });
