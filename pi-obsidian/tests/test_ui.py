@@ -54,6 +54,7 @@ def run(d, port, args):
     for folder in [home, local, remote, vault, d/"remote-home", d/"bin"]:
         folder.mkdir()
     env = dict(HOME=str(home), TERM="xterm-256color", LANG="C.UTF-8", PI_OFFLINE="1",
+               OBSIDIAN_VAULT=str(vault),
                PATH=os.pathsep.join([str(d/"bin"), os.environ["PATH"]]), NO_PROXY="127.0.0.1")
     names = [] if args.ssh else ["pi-obsidian"]
     for _ in range(2):
@@ -100,8 +101,6 @@ export default function(pi) {
     try:
         p.expect_exact("TEST_READY")
         time.sleep(.4)
-        send("/obsidian", "obsidian.json")
-        (agent/"obsidian.json").write_text(json.dumps({"vault": str(vault), "folder": "Pi"}))
         send("/obsidian", "当前分支没有可保存")
         send("LOCAL_QUESTION", "LOCAL_ANSWER")
         send("/obsidian", "未匹配到其他目录")

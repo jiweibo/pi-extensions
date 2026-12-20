@@ -4,7 +4,7 @@
 
 ## 安装
 
-在存放 Vault 的 Mac 上运行 Pi。扩展只需一个 TypeScript 文件，无需额外的 CLI、Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
+在存放 Vault 的 Mac 上运行 Pi。扩展只需一个 TypeScript 文件，不需要额外的 Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
 
 以下命令安装固定版本 0.3.0，也适用于升级。已有 `index.ts` 时会询问是否覆盖。如果你修改过源码，请先备份。
 
@@ -20,21 +20,25 @@
 )
 ```
 
-- **首次安装**后按下方说明配置笔记库。已有仓库源码时，也可以在仓库根目录执行 `sh install.sh pi-obsidian` 安装。脚本会保留内容不同的已有文件并停止。
-- **从 0.1.0 或 0.2.0 升级**时，在覆盖提示中输入 `y`，然后在 Pi 中执行 `/reload`。原有的 `obsidian.json` 和笔记无需迁移。旧命令中的 `--auto` 仍然有效，可以省略。如果想保留直接写入的习惯，请加 `--to`，例如 `/obsidian --to Pi/local`。
+- **首次安装**后按下方说明启用 Obsidian CLI。已有仓库源码时，也可以在仓库根目录执行 `sh install.sh pi-obsidian` 安装。脚本会保留内容不同的已有文件并停止。
+- **从 0.1.0 或 0.2.0 升级**时，在覆盖提示中输入 `y`，然后在 Pi 中执行 `/reload`。已有笔记无需迁移，旧的 `obsidian.json` 也会作为最后的兼容回退。旧命令中的 `--auto` 仍然有效，可以省略。如果想保留直接写入的习惯，请加 `--to`，例如 `/obsidian --to Pi/local`。
 
 ## 配置
 
-在本机创建 `~/.pi/agent/obsidian.json`，将示例中的 `vault` 改成已有笔记库的根目录。可用绝对路径或 `~/`。如果 Pi 使用自定义 agent 目录，配置文件也放在该目录下。
+扩展优先通过 Obsidian CLI 的 `eval` 命令读取当前活动 Vault。请先在 Obsidian 设置中启用命令行界面，并保持 Obsidian 运行。Pi 会读取 Vault 根目录和 Obsidian 的新建文件位置设置，默认目录会跟随 `newFileLocation` 和 `newFileFolderPath`。
 
-```json
-{
-  "vault": "~/Documents/My Vault",
-  "folder": "Pi"
-}
+启动 Pi 后直接执行 `/obsidian` 即可。这个流程不需要创建 `~/.pi/agent/obsidian.json`。
+
+如果运行环境没有可用的 CLI，例如服务器或自动化测试，可以使用环境变量提供无交互回退：
+
+```bash
+export OBSIDIAN_VAULT="$HOME/Documents/My Vault"
+export OBSIDIAN_FOLDER="Pi"  # 可选，省略时读取 Obsidian 的 app.json，仍没有时使用 Pi
 ```
 
-`folder` 决定菜单中的默认位置，省略时使用 `Pi`。扩展会在它后面加上工作区名，例如 `Pi/local` 或 `Pi/vllm`。即使没有匹配的推荐目录，也会等你确认默认位置或输入其他目录。
+发现顺序是当前活动 Vault 的 CLI、`OBSIDIAN_VAULT`、当前目录向上查找 `.obsidian`，最后才读取已有的 `obsidian.json`。环境变量和兼容文件都不需要提交到项目。CLI 不可用且找不到这些回退来源时，扩展会给出明确错误，不会写入其他目录。
+
+默认目录会在基础目录后加上工作区名，例如 `Pi/local` 或 `Pi/vllm`。显式指定 `--to` 时，路径从 Vault 根目录开始，不再附加默认目录和工作区名。
 
 **验证安装**时，启动 Pi 或执行 `/reload`。等 Pi 完成一次回答后，输入 `/obsidian 测试笔记`。在目录菜单按 Esc 可退出且不写文件，选中目录后按 Enter 则保存并显示相对路径。
 

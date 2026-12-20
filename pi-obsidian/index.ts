@@ -1,11 +1,13 @@
 // Pi 1.10.0. User commands only. Never route Vault I/O through an agent tool.
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, parse } from "node:path";
+import { dirname, isAbsolute, join, parse } from "node:path";
+import { promisify } from "node:util";
 import {
   BorderedLoader, getAgentDir, parseFrontmatter, parseSkillBlock,
   type ExtensionAPI, type ExtensionCommandContext, type SessionEntry,
@@ -13,7 +15,9 @@ import {
 
 type Mode = "answer" | "log" | "summary";
 type Turn = { role: "user" | "assistant"; text: string };
+type VaultSettings = { root: string; folder: string; source: "cli" | "env" | "cwd" | "legacy" };
 const usage = '/obsidian [--summary|--log] [--to "目录"] [标题]';
+const execFileAsync = promisify(execFile);
 
 function options(args: string) {
   let mode: Mode = "answer", explicitAuto = false, to: string | undefined;
@@ -83,18 +87,96 @@ function folderParts(folder: unknown) {
   return parts;
 }
 
-function destination(name: string, to?: string) {
-  const path = join(getAgentDir(), "obsidian.json");
-  let config;
-  try { config = JSON.parse(readFileSync(path, "utf8")); }
-  catch { throw Error("请检查本机 " + path + " 是否存在且为有效 JSON。"); }
-  const vault = config?.vault, folder = config?.folder ?? "Pi";
-  if (typeof vault !== "string" || !(isAbsolute(vault) || vault.startsWith("~/")))
-    throw Error("vault 必须是本机已有笔记库的绝对路径或 ~/ 路径。");
-  const root = realpathSync(vault.startsWith("~/") ? join(homedir(), vault.slice(2)) : vault);
-  if (root === parse(root).root || !statSync(root).isDirectory()) throw Error("无效的 Vault 目录。");
-  const parts = to === undefined ? [...folderParts(folder), name] : folderParts(to);
-  return { root, parts, workspace: name };
+function absoluteDirectory(value: unknown) {
+  if (typeof value !== "string" || !(isAbsolute(value) || value.startsWith("~/"))) return undefined;
+  const path = value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
+  try {
+    const root = realpathSync(path);
+    if (root === parse(root).root || !statSync(root).isDirectory()) return undefined;
+    return root;
+  } catch { return undefined; }
+}
+
+function appFolder(root: string) {
+  try {
+    const app = JSON.parse(readFileSync(join(root, ".obsidian", "app.json"), "utf8"));
+    if (app?.newFileLocation === "folder" && typeof app.newFileFolderPath === "string")
+      return app.newFileFolderPath;
+  } catch { /* Obsidian may not have written app.json yet. */ }
+  return "Pi";
+}
+
+export function parseObsidianCliState(output: string) {
+  for (const line of output.split(/\r?\n/).reverse()) {
+    try {
+      const value = JSON.parse(line.trim());
+      if (value && typeof value.path === "string") return value as {
+        path: string; newFileLocation?: unknown; newFileFolderPath?: unknown;
+      };
+    } catch { /* CLI may include a status line before the JSON result. */ }
+  }
+  return undefined;
+}
+
+async function runObsidianCli(code: string) {
+  const command = process.env.OBSIDIAN_CLI || "obsidian";
+  const result = await execFileAsync(command, ["eval", `code=${code}`], {
+    timeout: 1800, maxBuffer: 64 * 1024, windowsHide: true,
+  });
+  return result.stdout;
+}
+
+export async function discoverVault(
+  agentDir = getAgentDir(), cwd = process.cwd(), runCli: (code: string) => Promise<string> = runObsidianCli,
+): Promise<VaultSettings> {
+  const cliCode = 'JSON.stringify({path: app.vault?.adapter?.basePath, ' +
+    'newFileLocation: app.vault?.getConfig?.("newFileLocation"), ' +
+    'newFileFolderPath: app.vault?.getConfig?.("newFileFolderPath")})';
+  try {
+    const state = parseObsidianCliState(await runCli(cliCode));
+    const root = absoluteDirectory(state?.path);
+    if (root) {
+      const cliFolder = state?.newFileLocation === "folder" && typeof state.newFileFolderPath === "string"
+        ? state.newFileFolderPath : appFolder(root);
+      try { folderParts(cliFolder); return { root, folder: cliFolder, source: "cli" }; }
+      catch { return { root, folder: "Pi", source: "cli" }; }
+    }
+  } catch { /* Continue with headless and local fallbacks. */ }
+
+  const envRoot = absoluteDirectory(process.env.OBSIDIAN_VAULT);
+  if (envRoot) {
+    const folder = process.env.OBSIDIAN_FOLDER ?? appFolder(envRoot);
+    try { folderParts(folder); return { root: envRoot, folder, source: "env" }; }
+    catch { throw Error("OBSIDIAN_FOLDER 必须是笔记库内的相对目录。"); }
+  }
+
+  let current = realpathSync(cwd);
+  while (true) {
+    if (statSync(join(current, ".obsidian"), { throwIfNoEntry: false })?.isDirectory())
+      return { root: current, folder: appFolder(current), source: "cwd" };
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  const legacyPath = join(agentDir, "obsidian.json");
+  try {
+    const config = JSON.parse(readFileSync(legacyPath, "utf8"));
+    const root = absoluteDirectory(config?.vault);
+    if (!root) throw Error("vault 必须是本机已有笔记库的绝对路径或 ~/ 路径。");
+    const folder = config?.folder ?? "Pi";
+    folderParts(folder);
+    return { root, folder, source: "legacy" };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("vault 必须")) throw error;
+  }
+  throw Error("未找到 Obsidian Vault。请启动 Obsidian 并启用 CLI，或设置 OBSIDIAN_VAULT。");
+}
+
+async function destination(name: string, to?: string) {
+  const vault = await discoverVault();
+  const parts = to === undefined ? [...folderParts(vault.folder), name] : folderParts(to);
+  return { root: vault.root, parts, workspace: name };
 }
 
 // Compare names locally. Never open existing notes or include Vault metadata in a model request.
@@ -170,7 +252,7 @@ function noteTitle(title: string, mode: Mode, body: string, created: string) {
   return Array.from(clean).slice(0, 55).join("").trim() || fallback + " " + created.slice(0, 19).replace(/[T:]/g, "-");
 }
 
-function save(dest: ReturnType<typeof destination>, mode: Mode, title: string, body: string) {
+function save(dest: Awaited<ReturnType<typeof destination>>, mode: Mode, title: string, body: string) {
   if (realpathSync(dest.root) !== dest.root) throw Error("笔记库路径已改变，未保存。");
   let dir = dest.root;
   for (const part of dest.parts) {
@@ -250,7 +332,7 @@ export default function register(pi: ExtensionAPI) {
       try {
         const { mode, title, to } = options(args);
         const sm = ctx.sessionManager, leaf = sm.getLeafId(), session = sm.getSessionId();
-        const dest = destination(workspace(sm.getEntries()), to);
+        const dest = await destination(workspace(sm.getEntries()), to);
         const turns = dialogue(sm.getBranch());
         if (!turns.length) throw Error("当前分支没有可保存的对话。");
         let body: string | null;

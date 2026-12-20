@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import register, { dialogue } from "../index.ts";
+import register, { dialogue, discoverVault, parseObsidianCliState } from "../index.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "pi-obsidian-"));
 const old = process.env.PI_CODING_AGENT_DIR;
@@ -85,6 +85,38 @@ test("context edits, removed messages and expanded skill prompts are respected",
     {type:"context_edit",targetId:"a",replacement:null}]), [{role:"user",text:"edited"}]);
   assert.deepEqual(dialogue([user('<skill name="sample" location="/private/SKILL.md">\nINTERNAL\n</skill>\n\nJust this')]),
     [{role:"user",text:"Just this"}]);
+});
+
+test("parses the JSON result emitted by Obsidian eval", () => {
+  assert.deepEqual(parseObsidianCliState("Obsidian CLI\n{\"path\":\"/tmp/Vault\",\"newFileLocation\":\"folder\",\"newFileFolderPath\":\"Notes\"}\n"), {
+    path: "/tmp/Vault", newFileLocation: "folder", newFileFolderPath: "Notes",
+  });
+  assert.equal(parseObsidianCliState("not json"), undefined);
+});
+
+test("uses the active Vault returned by the CLI without obsidian.json", async () => {
+  const vault = mkdtempSync(join(tmp, "CLI Vault "));
+  const found = await discoverVault(join(tmp, "missing-agent"), tmp, async () => JSON.stringify({
+    path: vault, newFileLocation: "folder", newFileFolderPath: "技术/记录",
+  }));
+  assert.deepEqual(found, { root: vault, folder: "技术/记录", source: "cli" });
+});
+
+test("uses OBSIDIAN_VAULT as a headless fallback and does not require a config file", async () => {
+  const vault = mkdtempSync(join(tmp, "Env Vault "));
+  const previousVault = process.env.OBSIDIAN_VAULT;
+  const previousFolder = process.env.OBSIDIAN_FOLDER;
+  process.env.OBSIDIAN_VAULT = vault;
+  process.env.OBSIDIAN_FOLDER = "Pi/Headless";
+  try {
+    const found = await discoverVault(join(tmp, "missing-agent"), tmp, async () => { throw Error("CLI unavailable"); });
+    assert.deepEqual(found, { root: vault, folder: "Pi/Headless", source: "env" });
+  } finally {
+    if (previousVault === undefined) delete process.env.OBSIDIAN_VAULT;
+    else process.env.OBSIDIAN_VAULT = previousVault;
+    if (previousFolder === undefined) delete process.env.OBSIDIAN_FOLDER;
+    else process.env.OBSIDIAN_FOLDER = previousFolder;
+  }
 });
 
 test("last answer preserves Markdown, exclusive creation never overwrites even a symlink", async () => {
