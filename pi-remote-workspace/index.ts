@@ -1,7 +1,7 @@
 // Based on Pi 1.10.0 packages/coding-agent/examples/extensions/ssh.ts (MIT).
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { basename, join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createBashTool, createEditTool, createReadTool, createWriteTool,
@@ -102,6 +102,16 @@ function binding(entries: FileEntry[]): Workspace | undefined {
 
 function same(a?: Workspace, b?: Workspace) {
   return a?.name === b?.name && a?.host === b?.host && a?.root === b?.root;
+}
+
+function sessionLabel(session: Awaited<ReturnType<typeof SessionManager.list>>[number], index: number) {
+  const title = session.name?.trim() || session.firstMessage?.replace(/\s+/gu, " ").trim() || session.id;
+  const shortTitle = title.length > 72 ? title.slice(0, 69) + "…" : title;
+  const modified = session.modified instanceof Date && !Number.isNaN(session.modified.valueOf())
+    ? session.modified.toISOString().slice(0, 16).replace("T", " ")
+    : "";
+  const suffix = modified ? ` · ${modified}` : ` · ${basename(session.path, ".jsonl")}`;
+  return `${index + 1}. ${shortTitle}${suffix}`;
 }
 
 async function passwordInput(ctx: ExtensionContext, host: string) {
@@ -257,8 +267,8 @@ export default function register(pi: ExtensionAPI) {
         if (parts.length > 1 || parts[0]?.startsWith("-"))
           return ctx.ui.notify("Usage: /ws [name|local] [--resume|--new]", "warning");
         const fresh = mode === "new";
-        const resumeWithPi = mode === "resume";
-        const here = (fresh || resumeWithPi) && !parts.length;
+        const resumeWithPicker = mode === "resume";
+        const here = (fresh || resumeWithPicker) && !parts.length;
         const requested = here ? current?.name ?? "local" : parts[0];
         const targets = requested === "local" ? {} : config();
         const name = requested || await ctx.ui.select("Workspace · " + (current?.name ?? "local"),
@@ -266,19 +276,36 @@ export default function register(pi: ExtensionAPI) {
         if (!name) return;
         const dest = name === "local" ? undefined : workspace(targets, name);
         if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
-        if (!fresh && !resumeWithPi && same(dest, current)) return;
+        if (!fresh && !resumeWithPicker && same(dest, current)) return;
         // Preflight before leaving the current session, including when restoring an existing one.
         if (dest) await connectWorkspace(dest, ctx, passwordCache);
-        if (resumeWithPi) {
-          if (same(dest, current)) {
-            ctx.ui.notify("工作区已就绪。现在执行 /resume，用 Pi 原生选择历史会话。", "info");
+        if (resumeWithPicker) {
+          const sessions = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
+          const matching = [];
+          for (const session of sessions) {
+            if (session.cwd !== ctx.cwd) continue;
+            // Read only. Opening a session through SessionManager.open can migrate it on disk.
+            const entries = parseSessionEntries(await readFile(session.path, "utf8"));
+            if (same(binding(entries), dest)) matching.push(session);
+          }
+          if (!matching.length) {
+            const target = dest ? `工作区 ${dest.name}` : "本地工作区";
+            ctx.ui.notify(`${target} 没有可恢复的会话。使用 /ws ${dest?.name ?? "local"} --new 创建新会话。`, "info");
             return;
           }
+          const choices = matching.map((session, index) => sessionLabel(session, index));
+          const selected = await ctx.ui.select(
+            `恢复工作区 · ${dest?.name ?? "local"}`,
+            choices,
+          );
+          if (!selected) return;
+          const index = choices.indexOf(selected);
+          if (index < 0) return;
+          const session = matching[index];
           if (!ctx.isIdle()) return;
-          await ctx.newSession({
-            async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); },
+          await ctx.switchSession(session.path, {
             async withSession(next) {
-              next.ui.notify("工作区已切换。现在执行 /resume，用 Pi 原生选择历史会话。", "info");
+              next.ui.notify(`已恢复工作区 ${dest?.name ?? "local"} 的会话。`, "info");
             },
           });
           return;

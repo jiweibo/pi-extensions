@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { checkSsh, loadConfig, passwordAuthRequired, workspace, request, sshArgs, remoteWorkerCommand } from "../transport.ts";
 import register, { completion, remotePath, remoteTools } from "../index.ts";
 
@@ -202,9 +203,9 @@ test("remote @ path completion with spaces, Unicode and no local fallback", asyn
   assert.equal(await get("@missing"),null);
 });
 const saved = data => ({ type:"custom", customType:"pi-remote-workspace", data });
-function instance(entries = []) {
+function instance(entries = [], sessionDir = join(tmp, "sessions")) {
   const events = {}, commands = {}, tools = {}, notices = [], status = [], active = [], changes = [];
-  const dir = join(tmp, "sessions");
+  const selections = [];
   register({
     on: (n,h) => { events[n]=h; },
     registerCommand: (n,h) => { commands[n]=h; },
@@ -213,19 +214,35 @@ function instance(entries = []) {
   });
   const ctx = {
     cwd: tmp, mode: "tui", isIdle: () => true,
-    sessionManager: {getEntries:()=>entries, getSessionDir:()=>dir},
+    sessionManager: {getEntries:()=>entries, getSessionDir:()=>sessionDir},
     ui: { setStatus:(n,v)=>status.push(v), notify:msg=>notices.push(msg), addAutocompleteProvider() {},
-      select:async (_,names) => { assert.deepEqual(names,["local","A","B","down"]); return "B"; } },
+      select:async (prompt,names) => {
+        if (prompt.startsWith("Workspace ·")) {
+          assert.deepEqual(names,["local","A","B","down"]);
+          return "B";
+        }
+        selections.push({prompt,names});
+        return names[0];
+      } },
     newSession:async ({setup,withSession})=>{
       const added = [];
       await setup({appendCustomEntry:(customType,data)=>added.push({type:"custom",customType,data})});
       changes.push(added);
       await withSession?.(ctx);
     },
-    switchSession:async path=>changes.push(path),
+    switchSession:async (path,options)=>{ changes.push(path); await options?.withSession?.(ctx); },
   };
-  return {events, commands, tools, notices, status, active, changes, ctx,
+  return {events, commands, tools, notices, status, active, changes, selections, ctx,
     start:()=>events.session_start({},ctx), ws:name=>commands.ws.handler(name,ctx)};
+}
+
+function savedSession(sessionDir, target, title) {
+  const session = SessionManager.create(tmp, sessionDir);
+  session.newSession();
+  session.appendCustomEntry("pi-remote-workspace", target);
+  session.appendSessionInfo(title);
+  session.appendMessage({ role:"user", content:title, timestamp:Date.now() });
+  return session.getSessionFile();
 }
 
 test("local startup registers only /ws, without any config, SSH or tool override", async () => {
@@ -254,15 +271,26 @@ test("selector creates a marked session after a successful probe, local is unmar
   await remote.ws("local");
   assert.deepEqual(remote.changes, [[]]);
 });
-test("--resume switches context before delegating session choice to Pi", async () => {
-  const remote = instance([saved(a)]);
+test("--resume lists only the selected workspace sessions and switches directly", async () => {
+  const sessionDir = mkdtempSync(join(tmp, "resume-"));
+  const first = savedSession(sessionDir, b, "B first task");
+  savedSession(sessionDir, a, "A task must stay hidden");
+  const second = savedSession(sessionDir, b, "B second task");
+  const remote = instance([saved(a)], sessionDir);
   await remote.ws("B --resume");
-  assert.deepEqual(remote.changes, [[saved(b)]]);
-  assert.match(remote.notices.at(-1), /\/resume/);
-  const current = instance([saved(a)]);
-  await current.ws("--resume");
+  assert.ok(remote.changes[0] === first || remote.changes[0] === second);
+  assert.equal(remote.selections.length, 1);
+  assert.equal(remote.selections[0].names.length, 2);
+  assert.ok(remote.selections[0].names.every(label => !label.includes("A task must stay hidden")));
+  assert.match(remote.notices.at(-1), /已恢复工作区 B/);
+  rmSync(sessionDir, { recursive:true, force:true });
+
+  const emptyDir = mkdtempSync(join(tmp, "resume-empty-"));
+  const current = instance([saved(a)], emptyDir);
+  await current.ws("A --resume");
   assert.deepEqual(current.changes, []);
-  assert.match(current.notices.at(-1), /\/resume/);
+  assert.match(current.notices.at(-1), /没有可恢复的会话/);
+  rmSync(emptyDir, { recursive:true, force:true });
   assert.equal(current.commands.ws.getArgumentCompletions("A --r")[0].value, "A --resume");
 });
 test("--new keeps the current target or explicitly selects a new one, with no copied chat", async () => {

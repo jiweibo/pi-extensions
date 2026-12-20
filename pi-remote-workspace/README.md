@@ -1,6 +1,6 @@
 # Pi Remote Workspace 0.5.0
 
-在本机运行 `pi`，用 `/ws` 切换本地和 SSH 项目。每个工作区都可以保留多份 Pi 会话。想继续最近任务用 `/ws vllm`，想交给 Pi 原生会话选择器用 `/ws vllm --resume`，想在当前工作区重新开始用 `/ws --new`。
+在本机运行 `pi`，用 `/ws` 切换本地和 SSH 项目。每个工作区都可以保留多份 Pi 会话。想继续最近任务用 `/ws vllm`，想只查看 vllm 的历史会话用 `/ws vllm --resume`，想在当前工作区重新开始用 `/ws --new`。
 
 ## 安装
 
@@ -11,7 +11,7 @@
 ```bash
 (
   set -eu
-  ref=e19681bac2edbfdcf5839cbc668e63dcb4febde2
+  ref=fc4eb45259fbb94c3b73f5df6e137135b3b7c38c
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
@@ -98,17 +98,17 @@ ssh dev-server 'true'
 | `/ws vllm` | 切回 vllm，继续最近的对话。重复选择当前工作区时保持原会话 |
 | `/ws --new` | 在当前工作区新建会话。保留主机、目录和项目文件，旧对话单独保存 |
 | `/ws vllm --new` | 直接进入 vllm 的全新会话，跳过历史会话查找 |
-| `/ws vllm --resume` | 切换到 vllm 上下文后，执行 Pi 原生 `/resume` 选择历史会话 |
+| `/ws vllm --resume` | 只列出 vllm 的历史会话，选择后直接恢复 |
 | `/ws local --new` | 在本地新建会话，与 Pi 原生 `/new` 一样不带 SSH 绑定 |
 | `/ws local` | 回到当前启动目录最近的本地会话。没有记录时新建 |
 | `/quit` | 退出 Pi。另装 [Exit](../pi-exit/) 后也可以用 `/exit` |
 | 在终端执行 `pi -c` | 从同一启动目录继续最近保存的 Pi 会话，包含远程工作区绑定 |
 
-**在远端开新对话请用 `/ws --new`。** Pi 原生 `/new` 会回到本地。需要使用 Pi 原生会话选择器时，执行 `/ws vllm --resume`，随后执行 `/resume`。Pi 选中的会话如果带有 Remote Workspace 标记，扩展会自动重新绑定对应的 SSH 工作区。恢复后请核对状态栏中的 SSH 目标。
+**在远端开新对话请用 `/ws --new`。** Pi 原生 `/new` 会回到本地。需要只查看某个工作区的历史会话时，执行 `/ws vllm --resume`，扩展会过滤出工作区名、主机和项目根目录都匹配的会话，选择后直接恢复。Pi 原生 `/resume` 仍然用于查看当前启动目录下的全部会话。恢复后请核对状态栏中的 SSH 目标。
 
 ### 远端项目规则和记忆
 
-同一远端项目的会话共用项目文件，消息和工具结果分别保存。扩展在进入、恢复、新建远程会话及执行 `/reload` 时，重新读取远端项目根目录中的 UTF-8 文件。普通对话轮次使用已读取的内容。Pi 原生 `/resume` 选择历史会话后，扩展依据会话中的工作区标记重新绑定工具和项目上下文。
+同一远端项目的会话共用项目文件，消息和工具结果分别保存。扩展在进入、恢复、新建远程会话及执行 `/reload` 时，重新读取远端项目根目录中的 UTF-8 文件。普通对话轮次使用已读取的内容。使用 `/ws NAME --resume` 恢复时，扩展依据会话中的工作区标记重新绑定工具和项目上下文。
 
 | 文件 | 用途 | 自动加载规则 |
 | --- | --- | --- |
@@ -131,17 +131,20 @@ flowchart TD
     Start["/ws 选择目标"] --> Choice{"目标位置"}
     Choice -->|远端| SSH["验证 SSH 和项目目录"]
     SSH -->|失败| Stay["留在当前会话"]
-    SSH -->|成功| Mode{"指定 --new？"}
+    SSH -->|成功| Mode{"参数"}
     Choice -->|本地| Mode
-    Mode -->|是| Create["新建会话"]
-    Mode -->|否| Lookup["查找目标最近的 Pi 会话"]
+    Mode -->|--new| Create["新建会话"]
+    Mode -->|--resume| Filter["过滤目标工作区会话"]
+    Mode -->|无参数| Lookup["查找目标最近的 Pi 会话"]
     Lookup -->|有记录| Resume["恢复对话"]
     Lookup -->|首次使用| Create
+    Filter -->|选择| Resume
+    Filter -->|无匹配| Stay
     Resume --> Bind["绑定工具，刷新远端规则和记忆"]
     Create --> Bind
 ```
 
-Pi 按本地启动目录保存历史。扩展在远程会话中记录工作区名、主机和目录，三项都相同才恢复该对话。Pi 原生管理历史、分支、压缩和 `/resume` 选择器。`/ws NAME --resume` 只负责准备工作区上下文，随后由 Pi 原生 `/resume` 选择具体会话。刚切换但还没发送对话消息时，Pi 可能尚未保存新会话，`pi -c` 会继续上一份已保存的会话。`/ws` 需要支持持久化的交互终端，请在空闲时切换。
+Pi 按本地启动目录保存历史。扩展在远程会话中记录工作区名、主机和目录，三项都相同才恢复该对话。Pi 原生管理历史、分支、压缩和全局 `/resume` 选择器。`/ws NAME --resume` 会读取当前启动目录中的会话文件，过滤出三项标记都匹配的会话，再由扩展选择并直接恢复。没有匹配项时不会创建临时会话，也不会自动回退到本地。刚切换但还没发送对话消息时，Pi 可能尚未保存新会话，`pi -c` 会继续上一份已保存的会话。`/ws` 需要支持持久化的交互终端，请在空闲时切换。
 
 - **本地**会话使用原有工具。直接运行 `pi` 或使用 `/new` 新建无工作区标记的会话，默认在本地操作。
 - **远程**会话的 `read`、`write`、`edit`、`bash`、`!` 和 `@` 路径补全指向远端。文件工具限制在项目内，Shell 具有该 SSH 账户的权限。每次命令启动独立 Bash，`cd` 和 `export` 只影响当前命令。若提示 Python 3 不存在，请检查工作区下的虚拟环境路径，或在 `workspaces.json` 中填写 `python` 的绝对路径。没有 Python 3 时，扩展会列出已检查的路径。
