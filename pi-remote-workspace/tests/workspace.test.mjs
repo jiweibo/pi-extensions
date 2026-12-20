@@ -253,6 +253,17 @@ test("selector creates a marked session after a successful probe, local is unmar
   await remote.ws("local");
   assert.deepEqual(remote.changes, [[]]);
 });
+test("--resume switches context before delegating session choice to Pi", async () => {
+  const remote = instance([saved(a)]);
+  await remote.ws("B --resume");
+  assert.deepEqual(remote.changes, [[saved(b)]]);
+  assert.match(remote.notices.at(-1), /\/resume/);
+  const current = instance([saved(a)]);
+  await current.ws("A --resume");
+  assert.deepEqual(current.changes, []);
+  assert.match(current.notices.at(-1), /\/resume/);
+  assert.equal(current.commands.ws.getArgumentCompletions("A --r")[0].value, "A --resume");
+});
 test("--new keeps the current target or explicitly selects a new one, with no copied chat", async () => {
   const remote = instance([saved(a), { type: "message", message: { role: "user", content: "previous" } }]);
   await remote.ws("--new");
@@ -261,6 +272,7 @@ test("--new keeps the current target or explicitly selects a new one, with no co
   await remote.ws("local --new");
   assert.deepEqual(remote.changes, [[saved(a)], [saved(a)], [saved(b)], []]);
   const suggest = remote.commands.ws.getArgumentCompletions;
+  assert.deepEqual(suggest("--r")[0], { value: "--resume", label: "--resume" });
   assert.equal(suggest("--n")[0].value, "--new");
   assert.equal(suggest("A --n")[0].value, "A --new");
   assert.deepEqual(suggest("A --new"), []);

@@ -230,16 +230,19 @@ export default function register(pi: ExtensionAPI) {
 
   let switching = false;
   pi.registerCommand("ws", {
-    description: "Resume a workspace or start a fresh session (/ws [name|local] [--new])",
+    description: "Switch workspace, then resume or start a session (/ws [name|local] [--resume|--new])",
     getArgumentCompletions(prefix) {
       const names = ["local"];
       try { names.push(...Object.keys(config())); } catch { /* /ws reports configuration errors. */ }
       if (prefix.includes(" ")) {
         const name = prefix.split(" ")[0];
-        const value = name + " --new";
-        return names.includes(name) && value !== prefix && value.startsWith(prefix) ? [{ value, label: value }] : [];
+        const options = ["--resume", "--new"];
+        return names.includes(name)
+          ? options.filter(option => (name + " " + option).startsWith(prefix) && name + " " + option !== prefix)
+              .map(option => ({ value: name + " " + option, label: name + " " + option }))
+          : [];
       }
-      names.push("--new");
+      names.push("--resume", "--new");
       return names.filter(n => n.startsWith(prefix) && n !== prefix).map(n => ({ value: n, label: n }));
     },
     async handler(args, ctx) {
@@ -249,10 +252,12 @@ export default function register(pi: ExtensionAPI) {
       try {
         const current = binding(ctx.sessionManager.getEntries());
         const parts = args.trim().split(/\s+/).filter(Boolean);
-        const fresh = parts.at(-1) === "--new";
-        if (fresh) parts.pop();
+        const mode = parts.at(-1) === "--new" ? "new" : parts.at(-1) === "--resume" ? "resume" : "auto";
+        if (mode !== "auto") parts.pop();
         if (parts.length > 1 || parts[0]?.startsWith("-"))
-          return ctx.ui.notify("Usage: /ws [name|local] [--new]", "warning");
+          return ctx.ui.notify("Usage: /ws [name|local] [--resume|--new]", "warning");
+        const fresh = mode === "new";
+        const resumeWithPi = mode === "resume";
         const here = fresh && !parts.length;
         const requested = here ? current?.name ?? "local" : parts[0];
         const targets = requested === "local" ? {} : config();
@@ -261,9 +266,19 @@ export default function register(pi: ExtensionAPI) {
         if (!name) return;
         const dest = name === "local" ? undefined : workspace(targets, name);
         if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
-        if (!fresh && same(dest, current)) return;
+        if (!fresh && !resumeWithPi && same(dest, current)) return;
         // Preflight before leaving the current session, including when restoring an existing one.
         if (dest) await connectWorkspace(dest, ctx, passwordCache);
+        if (resumeWithPi) {
+          if (same(dest, current)) {
+            ctx.ui.notify("工作区已就绪。现在执行 /resume，用 Pi 原生选择历史会话。", "info");
+            return;
+          }
+          if (!ctx.isIdle()) return;
+          await ctx.newSession({ async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); } });
+          ctx.ui.notify("工作区已切换。现在执行 /resume，用 Pi 原生选择历史会话。", "info");
+          return;
+        }
         const sessions = fresh ? [] : await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
         for (const session of sessions) {
           if (session.cwd !== ctx.cwd) continue;
