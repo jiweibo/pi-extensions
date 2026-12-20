@@ -20,7 +20,7 @@
 )
 ```
 
-- **首次安装**后按下方说明启用 Obsidian CLI。已有仓库源码时，也可以在仓库根目录执行 `sh install.sh pi-obsidian` 安装。脚本会保留内容不同的已有文件并停止。
+- **首次安装**后按下方说明启用 Obsidian CLI。已有仓库源码时，也可以在仓库根目录执行 `sh install.sh pi-obsidian` 安装。仓库脚本默认会保留内容不同的已有文件并停止。确认要覆盖当前版本时，执行 `sh install.sh --force pi-obsidian`。
 - **从 0.1.0 或 0.2.0 升级**时，在覆盖提示中输入 `y`，然后在 Pi 中执行 `/reload`。已有笔记无需迁移，扩展不再读取 `obsidian.json`、环境变量或当前目录推断 Vault。旧命令中的 `--auto` 仍然有效，可以省略。如果想保留直接写入的习惯，请加 `--to`，例如 `/obsidian --to Pi/local`。
 
 ## 配置

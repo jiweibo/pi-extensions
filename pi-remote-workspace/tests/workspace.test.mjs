@@ -334,7 +334,7 @@ test("missing, malformed or changed binding and unavailable SSH fail closed on r
     assert.deepEqual(s.changes,[[]]);
   } finally { writeFileSync(file,JSON.stringify(projects)); }
 });
-test("standalone native install is repeatable and guards all files before copying", () => {
+test("standalone native install is repeatable, supports explicit overwrite and guards all files before copying", () => {
   const home = join(tmp,"fresh-home");
   const dir = join(home,".pi/agent/extensions/pi-remote-workspace");
   const install = (...names) => execFileSync("sh", ["../install.sh", ...names],
@@ -351,4 +351,7 @@ test("standalone native install is repeatable and guards all files before copyin
   assert.equal(readFileSync(join(dir,"worker.py"),"utf8"),"local changes");
   assert.ok(!existsSync(join(dir,"index.ts")));
   assert.ok(!existsSync(join(home,".pi/agent/extensions/pi-exit")));
+  install("--force", "pi-remote-workspace");
+  for (const file of ["index.ts","transport.ts","worker.py"])
+    assert.deepEqual(readFileSync(join(dir,file)), readFileSync(file));
 });

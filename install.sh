@@ -4,6 +4,19 @@ set -eu
 umask 077
 cd "$(dirname "$0")"
 dest="${HOME:?HOME is not set}/.pi/agent/extensions"
+force=0
+usage() {
+    echo "Usage: sh install.sh [--force] [pi-exit] [pi-recall] [pi-remote-workspace] [pi-obsidian]" >&2
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --force) force=1; shift ;;
+        --) shift; break ;;
+        -h|--help) usage; exit 0 ;;
+        -*) usage; exit 2 ;;
+        *) break ;;
+    esac
+done
 if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace pi-obsidian; fi
 
 files() {
@@ -16,7 +29,7 @@ files() {
 for name do
     case "$name" in
         pi-exit|pi-recall|pi-remote-workspace|pi-obsidian) ;;
-        *) echo "Usage: sh install.sh [pi-exit] [pi-recall] [pi-remote-workspace] [pi-obsidian]" >&2; exit 1 ;;
+        *) usage; exit 2 ;;
     esac
     dir="$dest/$name"
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
@@ -36,8 +49,12 @@ for name do
     for file in $(files "$name"); do
         test -f "$name/$file" || { echo "Missing $name/$file" >&2; exit 1; }
         target="$dir/$file"
-        if [ -L "$target" ] || { [ -e "$target" ] && { [ ! -f "$target" ] || ! cmp -s "$name/$file" "$target"; }; }; then
-            echo "Existing path left intact: $target. Back up your changes before replacing it." >&2
+        if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+            echo "Existing path left intact: $target. Remove the symlink or non-file path before installing." >&2
+            exit 1
+        fi
+        if [ "$force" -eq 0 ] && [ -e "$target" ] && ! cmp -s "$name/$file" "$target"; then
+            echo "Existing path left intact: $target. Back up your changes or rerun with --force to overwrite it." >&2
             exit 1
         fi
     done
@@ -51,8 +68,12 @@ for name do
     mkdir -p "$dest/$name"
     for file in $(files "$name"); do
         target="$dest/$name/$file"
-        if [ ! -e "$target" ]; then cp "$name/$file" "$target"; fi
+        if [ "$force" -eq 1 ] || [ ! -e "$target" ]; then cp "$name/$file" "$target"; fi
     done
-    echo "$dest/$name/index.ts"
+    if [ "$force" -eq 1 ]; then
+        echo "Installed or updated: $dest/$name/index.ts"
+    else
+        echo "$dest/$name/index.ts"
+    fi
 done
 echo "Restart Pi or run /reload."
