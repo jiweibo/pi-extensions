@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join as pathJoin, posix } from "node:path";
 
-type Target = { host: string; root: string };
+type Target = { host: string; root: string; python?: string };
 export type Config = Record<string, Target>;
 export type Workspace = Target & { name: string };
 
@@ -16,7 +16,8 @@ export function loadConfig(path: string): Config {
         !target || typeof target.host !== "string" ||
         !/^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(target.host) ||
         typeof target.root !== "string" || !target.root.startsWith("/") || /[\x00-\x1f\x7f]/.test(target.root) ||
-        posix.resolve(target.root) === "/" || Object.keys(target).some(k => k !== "host" && k !== "root"))
+        (target.python !== undefined && (typeof target.python !== "string" || !target.python || /[\x00-\x1f\x7f]/.test(target.python))) ||
+        posix.resolve(target.root) === "/" || Object.keys(target).some(k => k !== "host" && k !== "root" && k !== "python"))
       throw Error("Invalid workspace " + name + " in " + path + ". Use host and absolute root. 'local' is reserved.");
     target.root = posix.resolve(target.root);
   }
@@ -85,13 +86,28 @@ export function checkSsh(w: Workspace, password?: string): Promise<SshAuthCheck>
   });
 }
 
-export function remoteWorkerCommand(worker: string) {
-  const source = worker.replaceAll("'", "'\\''");
+function shellQuote(value: string) {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+export function remoteWorkerCommand(worker: string, w: Pick<Workspace, "root" | "python">) {
+  const root = w.root;
+  const candidates = [
+    w.python,
+    `${root}/.venv/bin/python3`, `${root}/.venv/bin/python`,
+    `${root}/venv/bin/python3`, `${root}/venv/bin/python`,
+    `${root}/.env/bin/python3`, `${root}/.env/bin/python`,
+    "python3", "python",
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  const checks = candidates.map((candidate, index) => {
+    const quoted = shellQuote(candidate);
+    return `${index === 0 ? "if" : "elif"} ${quoted} -c "import sys; raise SystemExit(sys.version_info[0] != 3)" >/dev/null 2>&1; then py=${quoted};`;
+  });
+  const source = shellQuote(worker);
   return [
-    "if command -v python3 >/dev/null 2>&1; then py=python3;",
-    "elif command -v python >/dev/null 2>&1 && python -c \"import sys; raise SystemExit(sys.version_info[0] != 3)\" >/dev/null 2>&1; then py=python;",
-    "else echo \"pi-remote-workspace: Python 3 is required on the remote host. Install python3 or expose a Python 3 executable as python.\" >&2; exit 127; fi;",
-    `exec \"$py\" -I -c '${source}'`,
+    checks.join(" "),
+    `else echo "pi-remote-workspace: Python 3 not found. Checked the configured python, root .venv, root venv, root .env and PATH. Install Python 3 or set python to an executable path in workspaces.json." >&2; exit 127; fi;`,
+    `exec \"$py\" -I -c ${source}`,
   ].join(" ");
 }
 
@@ -101,7 +117,7 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
     opts.signal?.throwIfAborted();
     const helper = opts.password === undefined ? undefined : askpass(opts.password);
     const worker = readFileSync(new URL("./worker.py", import.meta.url), "utf8");
-    const program = remoteWorkerCommand(worker);
+    const program = remoteWorkerCommand(worker, w);
     const child = spawn("ssh", [...sshArgs(w, opts.password === undefined), program], {
       stdio: "pipe", env: helper?.env,
     });

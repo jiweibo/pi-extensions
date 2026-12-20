@@ -36,7 +36,7 @@ sh install.sh pi-remote-workspace
 
 ## 配置
 
-先在 `~/.ssh/config` 设置 SSH 别名、端口、身份文件、跳板机或连接复用。手动连接一次，核对主机密钥，并确认可以免交互执行命令。远端需要 Bash 和 Python 3。扩展优先使用 `python3`，找不到时会检查 `python` 是否为 Python 3。
+先在 `~/.ssh/config` 设置 SSH 别名、端口、身份文件、跳板机或连接复用。手动连接一次，核对主机密钥，并确认可以免交互执行命令。远端需要 Bash 和 Python 3。Worker 会优先检查配置中的 `python`，然后检查工作区下的 `.venv`、`venv`、`.env`，最后检查 SSH 非交互环境 PATH 中的 `python3` 和 `python`。
 
 ```bash
 ssh dev-server
@@ -53,7 +53,19 @@ ssh -o BatchMode=yes dev-server 'if command -v python3 >/dev/null 2>&1; then com
 }
 ```
 
-`host` 可填 SSH 别名或 `user@host`。`root` 必须是已有的远端项目绝对路径，不能是 `/`。工作区名称可用英文字母、数字、下划线、点和连字符，首字符须为字母、数字或下划线。`local` 保留给本地。未配置时可以正常使用本地 Pi。
+`host` 可填 SSH 别名或 `user@host`。`root` 必须是已有的远端项目绝对路径，不能是 `/`。工作区名称可用英文字母、数字、下划线、点和连字符，首字符须为字母、数字或下划线。`python` 是可选的 Python 3 可执行文件路径或命令名，适合 Conda、模块环境或非标准安装路径。配置后会优先使用它，例如：
+
+```json
+{
+  "6000d-vllm": {
+    "host": "6000d-gpu",
+    "root": "/workspace/vllm",
+    "python": "/opt/conda/envs/vllm/bin/python"
+  }
+}
+```
+
+`local` 保留给本地。未配置时可以正常使用本地 Pi。工作区下的虚拟环境按以下路径自动检查：`.venv/bin/python3`、`.venv/bin/python`、`venv/bin/python3`、`venv/bin/python`、`.env/bin/python3` 和 `.env/bin/python`。所有候选都会先验证 Python 主版本为 3。
 
 ### SSH 密码与认证
 
@@ -131,7 +143,7 @@ flowchart TD
 Pi 按本地启动目录保存历史。扩展在远程会话中记录工作区名、主机和目录，三项都相同才恢复该对话。Pi 原生管理历史、分支和压缩。刚切换但还没发送对话消息时，Pi 可能尚未保存新会话，`pi -c` 会继续上一份已保存的会话。`/ws` 需要支持持久化的交互终端，请在空闲时切换。
 
 - **本地**会话使用原有工具。直接运行 `pi` 或使用 `/new` 新建无工作区标记的会话，默认在本地操作。
-- **远程**会话的 `read`、`write`、`edit`、`bash`、`!` 和 `@` 路径补全指向远端。文件工具限制在项目内，Shell 具有该 SSH 账户的权限。每次命令启动独立 Bash，`cd` 和 `export` 只影响当前命令。若提示 `python3: command not found`，请安装远端 Python 3，或确保 `python` 命令指向 Python 3。扩展会在更新后自动回退到 `python`，没有 Python 3 时会给出安装提示。
+- **远程**会话的 `read`、`write`、`edit`、`bash`、`!` 和 `@` 路径补全指向远端。文件工具限制在项目内，Shell 具有该 SSH 账户的权限。每次命令启动独立 Bash，`cd` 和 `export` 只影响当前命令。若提示 Python 3 不存在，请检查工作区下的虚拟环境路径，或在 `workspaces.json` 中填写 `python` 的绝对路径。没有 Python 3 时，扩展会列出已检查的路径。
 - **连接失败**时，远程操作不会自动改在本机执行。恢复会话时如出现 `SSH unavailable`，请检查连接和配置后执行 `/reload`，或用 `/ws local` 返回本地。若配置中原主机或目录已改变，`/ws --new` 会停止。核对新目标后，显式使用 `/ws 名称 --new`。
 - **扩展边界**。Pi 进程和其他扩展仍在本地运行。请勿同时加载其他接管相同工具或 `!` 的扩展。远端项目规则、代码和命令输出可能发送给所选模型服务，只连接可信项目。
 

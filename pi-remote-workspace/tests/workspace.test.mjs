@@ -35,8 +35,8 @@ writeExe("ssh", 'echo request >> "$HOME/requests"\n' +
   'fi\n[[ "${@: -2:1}" == offline ]] && exit 255\n' +
   'if [[ "$SSH_TEST_MODE" == python-fallback || "$SSH_TEST_MODE" == no-python ]]; then\n' +
   '  command="${!#}"\n' +
-  '  command="${command//command -v python3/false}"\n' +
-  '  [[ "$SSH_TEST_MODE" == no-python ]] && command="${command//command -v python/false}"\n' +
+  '  command="${command//python3/__missing_python3}"\n' +
+  '  [[ "$SSH_TEST_MODE" == no-python ]] && command="${command//python/__missing_python}"\n' +
   '  exec /bin/bash -c "$command"\n' +
   'fi\nexec /bin/bash -c "${!#}"\n');
 const tools = {};
@@ -49,6 +49,8 @@ test("flat config, reserved local, absolute paths and safe SSH aliases", () => {
   const path = join(tmp, "config.json");
   const check = value => { writeFileSync(path,JSON.stringify(value)); return loadConfig(path); };
   assert.equal(check({dev:{host:"user@dev-server",root:"/home/user/app/"}}).dev.root,"/home/user/app");
+  assert.equal(check({dev:{host:"user@dev-server",root:"/home/user/app",python:"/opt/conda/bin/python"}}).dev.python,"/opt/conda/bin/python");
+  assert.throws(() => check({dev:{host:"user@dev-server",root:"/home/user/app",python:"python\n--version"}}));
   for (const data of [null, [], {local:projects.A}, {"bad name":projects.B},
       ...[{host:"-oProxyCommand=id"},{host:"dev\nother"},{root:"../hello"},{root:"/tmp/.."},
           {root:"/home\0app"},{unknown:1}].map(changes=>({dev:{...projects.A,...changes}}))])
@@ -69,18 +71,32 @@ test("detects password authentication without prompting for key-only failures", 
   assert.equal(passwordAuthRequired("Permission denied, please try again."), true);
   assert.ok(sshArgs(a, false).includes("-oBatchMode=no"));
 });
+test("checks the workspace virtual environment before PATH and accepts an explicit interpreter", async () => {
+  const bin = join(root, ".venv/bin/python3");
+  mkdirSync(join(root, ".venv/bin"), { recursive: true });
+  writeFileSync(bin, "#!/bin/sh\nexec python3 \"$@\"\n", { mode: 0o700 });
+  try {
+    const program = remoteWorkerCommand("print(\"ok\")", a);
+    assert.match(program, /\.venv\/bin\/python3/);
+    assert.deepEqual(await request(a, "probe"), { agents: null, memory: null });
+    const configured = { ...a, python: "/opt/custom/python" };
+    assert.match(remoteWorkerCommand("print(\"ok\")", configured), /\/opt\/custom\/python/);
+  } finally {
+    rmSync(join(root, ".venv"), { recursive: true, force: true });
+  }
+});
 test("falls back to python when python3 is unavailable and reports a clear missing-runtime error", async () => {
   const worker = "print(\"ok\")";
-  const program = remoteWorkerCommand(worker);
-  assert.match(program, /command -v python3/);
-  assert.match(program, /command -v python/);
-  assert.match(program, /Python 3 is required/);
+  const program = remoteWorkerCommand(worker, a);
+  assert.match(program, /python3/);
+  assert.match(program, /python/);
+  assert.match(program, /Python 3 not found/);
   const previous = process.env.SSH_TEST_MODE;
   process.env.SSH_TEST_MODE = "python-fallback";
   try {
     assert.deepEqual(await request(a, "probe"), { agents: null, memory: null });
     process.env.SSH_TEST_MODE = "no-python";
-    await assert.rejects(request(a, "probe"), /Python 3 is required on the remote host/);
+    await assert.rejects(request(a, "probe"), /Python 3 not found/);
   } finally {
     if (previous === undefined) delete process.env.SSH_TEST_MODE;
     else process.env.SSH_TEST_MODE = previous;
