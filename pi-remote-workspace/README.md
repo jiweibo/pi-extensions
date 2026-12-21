@@ -11,7 +11,7 @@
 ```bash
 (
   set -eu
-  ref=88d2f0d4042ff1bb5d67028a7c92ebca0b45922c
+  ref=7faf14a69e52db9f2fa17718e01b497c54b7ca56
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
@@ -105,10 +105,28 @@ ssh dev-server 'true'
 | `/ws vllm --resume` | 只列出 vllm 的历史会话，选择后直接恢复 |
 | `/ws local --new` | 在本地新建会话，与 Pi 原生 `/new` 一样不带 SSH 绑定 |
 | `/ws local` | 回到当前启动目录最近的本地会话。没有记录时新建 |
+| `Esc` | 中断正在运行的远端命令，保留当前会话和 SSH 工作区 |
 | `/quit` | 退出 Pi。另装 [Exit](../pi-exit/) 后也可以用 `/exit` |
 | 在终端执行 `pi -c` | 从同一启动目录继续最近保存的 Pi 会话，包含远程工作区绑定 |
 
 **在远端开新对话请用 `/ws --new`。** Pi 原生 `/new` 会回到本地。需要只查看某个工作区的历史会话时，执行 `/ws vllm --resume`，扩展会过滤出工作区名、主机和项目根目录都匹配的会话，选择后直接恢复。Pi 原生 `/resume` 仍然用于查看当前启动目录下的全部会话。恢复后请核对状态栏中的 SSH 目标。
+
+### 中断远端任务
+
+在远程工作区运行前台任务时，按一次 **Esc**。模型调用的 `bash` 和手动输入的 `!`、`!!` 都沿用 Pi 的中断键。若改过快捷键，可用 `/hotkeys` 查看。命令超时也会触发同样的清理流程。
+
+例如，运行下面的第一条命令，看到 PID 和进程组号后按 Esc。回到输入框后执行第二条，确认仍在原来的远端目录。
+
+```text
+!ps -o pid,pgid,comm -p $$; exec sleep 60
+!pwd
+```
+
+扩展为每条 Bash 命令创建独立的进程组。取消时，本地通过原 SSH 通道通知远端，远端先向该组发送 `SIGTERM`，等待 750 毫秒后再向仍在组内的进程发送 `SIGKILL`。无需再次登录，也不会按进程名或 GPU 编号清理其他任务。已写入的文件会保留。
+
+**需要确认 GPU 是否释放时**，可用 `!nvidia-smi` 核对任务 PID。若取消后 3 秒内 SSH 仍未结束，扩展会终止本次本地 SSH 客户端。看到“未确认远端进程组已停止”时，请在连接恢复后检查实际进程状态。
+
+中断范围限于当前命令的进程组。通过 `setsid`、独立的 tmux 会话、systemd 或作业调度器启动的任务可能已脱离该组，请在相应的管理工具中停止。希望按 Esc 停止的 GPU 测试应直接以前台命令运行。
 
 ### 远端项目规则和记忆
 
@@ -156,6 +174,8 @@ Pi 按本地启动目录保存历史。扩展在远程会话中记录工作区�
 - **扩展边界**。Pi 进程和其他扩展仍在本地运行。请勿同时加载其他接管相同工具或 `!` 的扩展。远端项目规则、代码和命令输出可能发送给所选模型服务，只连接可信项目。
 
 ## 更新和卸载
+
+启用远端中断时，请在 Pi 空闲时从同一次提交一起更新 `transport.ts`、`worker.py` 和 `index.ts`，再执行 `/reload`。本地和远端处理程序使用配套的输入格式，无需更改 `workspaces.json` 或在服务器上安装软件。
 
 从 v0.4.0 更新时，保留已有的 `workspaces.json` 和 Pi 会话。先在 Pi 中执行 `/ws local` 并退出。将 `~/.pi/agent/extensions/pi-remote-workspace/` 移到扩展目录外即完成卸载。使用仓库安装脚本更新时，执行 `sh install.sh --force pi-remote-workspace` 覆盖三个扩展文件。卸载或禁用扩展后，Pi 不会识别远程绑定，请勿在这种状态下续用远程会话执行命令。
 
