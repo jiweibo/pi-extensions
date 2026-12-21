@@ -12,6 +12,42 @@ npm test
 
 单元测试用临时可执行文件代替 SSH 客户端，运行实际 Pi 工具和 Python 处理程序。覆盖配置、文件边界、冲突写入、超时、取消、远端补全、会话绑定、切换期间的工具保护和重复安装。另检查 `--new` 参数和补全、主机或目录变更、规则文件优先级、记忆文件的 UTF-8 字节上限、无效编码和越界符号链接。不会读取个人 SSH 配置或访问远端。
 
+### SSH 认证异常离线回归
+
+`tests/workspace.test.mjs` 中的 SSH 客户端是临时 Bash 脚本，不是系统的 `ssh`。它模拟密码认证、主机密钥失败、网络失败、挂起、超时和取消，并把调用参数写入测试临时目录。测试会确认单次预检只启动一个 SSH 进程、密码不在 argv 中、`NumberOfPasswordPrompts=1` 生效，且将故障区分为 `auth-password`、`auth-key`、`host-key`、`network`、`protocol`、`timeout` 和 `cancelled`。成功、失败、超时和取消后都必须删除 `SSH_ASKPASS` 临时目录。下面的命令可以在 macOS 上使用隔离的 `HOME`、`TMPDIR` 和空的 SSH agent 环境执行：
+
+```bash
+cd /path/to/pi-extensions/pi-remote-workspace
+isolated_home=$(mktemp -d)
+isolated_tmp=$(mktemp -d)
+trap 'rm -rf "$isolated_home" "$isolated_tmp"' EXIT
+export HOME="$isolated_home"
+export TMPDIR="$isolated_tmp/"
+unset SSH_AUTH_SOCK
+npm run check
+npm test
+```
+
+如果尚未安装 npm 依赖，先执行 `npm ci --ignore-scripts --no-audit --no-fund`；它只从 npm registry 安装测试依赖，不启动 SSH 连接。验收过程中不会读取或修改 `~/.ssh/config`，也不会访问远端服务器。
+
+连接复用由用户已有的 OpenSSH 配置负责，扩展不会创建持久 ControlMaster socket。可以用临时配置验证 OpenSSH 的复用参数解析，而不触碰个人配置或发起连接：
+
+```bash
+ssh_home=$(mktemp -d)
+cat > "$ssh_home/config" <<EOF
+Host mock
+  HostName 127.0.0.1
+  ControlMaster auto
+  ControlPersist 30
+  ControlPath $ssh_home/control-%C
+  ForwardAgent no
+EOF
+ssh -F "$ssh_home/config" -G mock | grep -E '^(controlmaster|controlpersist|controlpath|forwardagent) '
+rm -rf "$ssh_home"
+```
+
+预期输出包含 `controlmaster auto`、`controlpersist 30`、临时 `controlpath` 和 `forwardagent no`。该检查只解析配置；不会建立 socket。实际连接验收仍需用户在确认主机密钥后手动运行 `ssh -o BatchMode=yes ALIAS true`，本测试套件不会代替这一步。
+
 ## 真实 Pi 与 OpenSSH 回环测试
 
 在允许启动临时 sshd 的非 root Linux 环境中运行。需要 OpenSSH 客户端、sshd、ssh-keygen、Python 3 和 pexpect。先安装上面的开发依赖。
