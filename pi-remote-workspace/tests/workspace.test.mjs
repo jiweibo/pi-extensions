@@ -1,11 +1,14 @@
-import { test, after } from "node:test";
+import { test, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { checkSsh, loadConfig, passwordAuthRequired, workspace, request, sshArgs, remoteWorkerCommand } from "../transport.ts";
+import {
+  checkSsh, classifySshFailure, SshCheckError, loadConfig, passwordAuthRequired,
+  workspace, request, sshArgs, remoteWorkerCommand,
+} from "../transport.ts";
 import register, { completion, remotePath, remoteTools } from "../index.ts";
 
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-workspace-")));
@@ -18,6 +21,8 @@ after(() => {
   Object.assign(process.env, old);
   rmSync(tmp, { recursive: true, force: true });
 });
+// Every mock SSH scenario is isolated so later tests cannot inherit a fake failure mode.
+afterEach(() => { delete process.env.SSH_TEST_MODE; });
 mkdirSync(root);
 writeFileSync(join(tmp,"requests"),"");
 const projects = {
@@ -29,11 +34,17 @@ const b = workspace(projects, "B");
 const writeExe = (name, data) => writeFileSync(join(tmp,name), "#!/bin/bash\n" + data, {mode:0o700});
 // Intercept the executable, not the worker. No system credentials or network are used.
 writeExe("ssh", 'echo request >> "$HOME/requests"\n' +
+  'echo "$*" >> "$HOME/ssh-argv"\n' +
+  'echo "${SSH_ASKPASS-}" >> "$HOME/askpass-path"\n' +
   'if [[ "$SSH_TEST_MODE" == password ]]; then\n' +
   '  [[ "$*" == *"-oBatchMode=yes"* ]] && { echo "Permission denied (publickey,password)." >&2; exit 255; }\n' +
   '  [[ "$($SSH_ASKPASS Password:)" == correct ]] && exit 0\n' +
   '  echo "Permission denied (publickey,password)." >&2; exit 255\n' +
-  'fi\n[[ "${@: -2:1}" == offline ]] && exit 255\n' +
+  'fi\n' +
+  'if [[ "$SSH_TEST_MODE" == check-timeout || "$SSH_TEST_MODE" == check-abort ]]; then sleep 10; exit 0; fi\n' +
+  'if [[ "$SSH_TEST_MODE" == host-key ]]; then echo "Host key verification failed." >&2; exit 255; fi\n' +
+  'if [[ "$SSH_TEST_MODE" == network ]]; then echo "ssh: connect to host offline port 22: Connection refused" >&2; exit 255; fi\n' +
+  '[[ "${@: -2:1}" == offline ]] && exit 255\n' +
   'if [[ "$SSH_TEST_MODE" == python-fallback || "$SSH_TEST_MODE" == no-python ]]; then\n' +
   '  command="${!#}"\n' +
   '  command="${command//python3/__missing_python3}"\n' +
@@ -72,6 +83,98 @@ test("detects password authentication without prompting for key-only failures", 
   assert.equal(passwordAuthRequired("Permission denied, please try again."), true);
   assert.ok(sshArgs(a, false).includes("-oBatchMode=no"));
 });
+function requestCount() {
+  return readFileSync(join(tmp, "requests"), "utf8").trim().split("\n").filter(Boolean).length;
+}
+function lastMockAskpass() {
+  const lines = readFileSync(join(tmp, "askpass-path"), "utf8").trimEnd().split("\n");
+  return lines.at(-1) || undefined;
+}
+function setSshTestMode(mode) {
+  process.env.SSH_TEST_MODE = mode;
+  rmSync(join(tmp, "ssh-argv"), { force: true });
+  rmSync(join(tmp, "askpass-path"), { force: true });
+}
+
+test("checkSsh caps OpenSSH prompts and keeps the password out of argv", async () => {
+  setSshTestMode("password");
+  const before = requestCount();
+  assert.equal(await checkSsh(a), "password");
+  const first = readFileSync(join(tmp, "ssh-argv"), "utf8").trim();
+  assert.ok(first.includes("-oNumberOfPasswordPrompts=1"));
+  assert.ok(first.includes("-oBatchMode=yes"));
+  assert.equal(requestCount() - before, 1, "one preflight owns one OpenSSH process");
+
+  const beforePassword = requestCount();
+  assert.equal(await checkSsh(a, "wrong"), "password");
+  const passwordArgv = readFileSync(join(tmp, "ssh-argv"), "utf8").trim();
+  assert.ok(passwordArgv.includes("-oBatchMode=no"));
+  assert.doesNotMatch(passwordArgv, /wrong/);
+  assert.equal(requestCount() - beforePassword, 1, "outer retry loop owns retries");
+  assert.equal(existsSync(lastMockAskpass()), false, "askpass directory is removed after auth failure");
+});
+
+test("checkSsh timeout kills the mock client and cleans the askpass helper", async () => {
+  setSshTestMode("check-timeout");
+  const before = requestCount();
+  const started = Date.now();
+  await assert.rejects(checkSsh(a, "correct", { timeout: 0.05 }), error => {
+    assert.ok(error instanceof SshCheckError);
+    assert.equal(error.kind, "timeout");
+    return true;
+  });
+  assert.ok(Date.now() - started < 1500, "a hung preflight must obey its total timeout");
+  assert.equal(requestCount() - before, 1, "timeout does not retry SSH");
+  assert.equal(existsSync(lastMockAskpass()), false, "askpass directory is removed after timeout");
+});
+
+test("checkSsh cancellation kills the mock client and cleans the askpass helper", async () => {
+  setSshTestMode("check-abort");
+  const controller = new AbortController();
+  const pending = checkSsh(a, "correct", { signal: controller.signal, timeout: 2 });
+  setTimeout(() => controller.abort(), 30);
+  await assert.rejects(pending, error => {
+    assert.ok(error instanceof SshCheckError);
+    assert.equal(error.kind, "cancelled");
+    return true;
+  });
+  assert.equal(existsSync(lastMockAskpass()), false, "askpass directory is removed after cancellation");
+});
+
+test("already-aborted checkSsh does not spawn or create an askpass helper", async () => {
+  setSshTestMode("success");
+  const controller = new AbortController();
+  controller.abort();
+  const before = requestCount();
+  await assert.rejects(checkSsh(a, "correct", { signal: controller.signal }), error => {
+    assert.ok(error instanceof SshCheckError);
+    assert.equal(error.kind, "cancelled");
+    return true;
+  });
+  assert.equal(requestCount(), before);
+  assert.equal(existsSync(join(tmp, "askpass-path")), false);
+});
+
+test("classifies host-key, network and auth failures without retrying them", async () => {
+  assert.equal(classifySshFailure("Host key verification failed.", 255), "host-key");
+  assert.equal(classifySshFailure("ssh: connect to host x port 22: Connection refused", 255), "network");
+  assert.equal(classifySshFailure("Permission denied (publickey).", 255), "auth-key");
+  assert.equal(classifySshFailure("Permission denied (publickey,password).", 255), "auth-password");
+  assert.equal(classifySshFailure("no matching cipher found", 255), "protocol");
+  setSshTestMode("host-key");
+  await assert.rejects(checkSsh(a), error => {
+    assert.ok(error instanceof SshCheckError);
+    assert.equal(error.kind, "host-key");
+    return true;
+  });
+  setSshTestMode("network");
+  await assert.rejects(checkSsh(a), error => {
+    assert.ok(error instanceof SshCheckError);
+    assert.equal(error.kind, "network");
+    return true;
+  });
+});
+
 test("checks the workspace virtual environment before PATH and accepts an explicit interpreter", async () => {
   const bin = join(root, ".venv/bin/python3");
   mkdirSync(join(root, ".venv/bin"), { recursive: true });

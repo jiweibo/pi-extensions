@@ -79,6 +79,10 @@ ssh-add ~/.ssh/id_ed25519
 ssh dev-server 'true'
 ```
 
+认证预检的总时限默认是 12 秒；`ConnectTimeout=8` 只限制 TCP 建连。调用方可以用 `AbortSignal` 取消一次预检，超时和取消都会终止本地 `ssh` 子进程并删除临时 `SSH_ASKPASS` 文件。扩展的密码流程最多三次，每次传给 OpenSSH 的 `NumberOfPasswordPrompts=1`，同时将 `ConnectionAttempts` 固定为 1，避免 OpenSSH 内部重试和扩展外层重试相乘。主机密钥、密码认证、密钥认证、网络不可达、协议、启动失败、超时和取消会保留为不同的内部故障类别，便于诊断；这些类别不会改变 `/ws` 的交互。
+
+`SSH_AUTH_SOCK` 会随本地 Pi 进程传给 OpenSSH。`-oForwardAgent=no` 只禁止把 agent 转发到远端，不影响本地 agent 参与认证。扩展不读取、修改或生成个人 SSH 配置，也不自行创建持久连接。如果你的 `~/.ssh/config` 已配置 `ControlMaster auto`、`ControlPersist` 和合适的 `ControlPath`，每次 `ssh` 调用会由 OpenSSH 自行复用连接；首次认证由 master 连接完成，后续预检和 worker 调用可能不再触发 askpass。这种复用的 socket 生命周期、权限和失效重连仍由 OpenSSH 配置负责。
+
 不要把 SSH 密码写入 `workspaces.json`，也不要在 `host` 中拼接密码。扩展不会使用 `sshpass`，密码通过临时 `SSH_ASKPASS` 交给 OpenSSH，临时文件在认证进程结束后删除。
 
 ## 日常使用

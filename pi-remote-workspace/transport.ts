@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as pathJoin, posix } from "node:path";
@@ -32,7 +32,10 @@ export function workspace(config: Config, name: string): Workspace {
 // OpenSSH owns identities, ports, jump hosts and connection sharing.
 export function sshArgs(w: Workspace, batchMode = true) {
   return ["-T", "-oBatchMode=" + (batchMode ? "yes" : "no"), "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
-    "-oForwardAgent=no", "-oForwardX11=no", "-oConnectTimeout=8", "-oServerAliveInterval=15",
+    "-oForwardAgent=no", "-oForwardX11=no", "-oConnectTimeout=8", "-oConnectionAttempts=1",
+    // The extension owns the outer password retry (three attempts in index.ts).
+    // Keep one OpenSSH prompt so those limits do not multiply.
+    "-oNumberOfPasswordPrompts=1", "-oServerAliveInterval=15",
     "-oServerAliveCountMax=3", "--", w.host];
 }
 
@@ -42,47 +45,142 @@ type Operation = "probe" | "shell" | "ls" | "read" | "write";
 
 export type SshAuthCheck = "ready" | "password";
 
+/** Options for the preflight authentication probe. `timeout` is in seconds. */
+export type SshCheckOptions = { signal?: AbortSignal; timeout?: number };
+
+export const DEFAULT_SSH_CHECK_TIMEOUT = 12;
+
+export type SshFailureKind = "cancelled" | "timeout" | "spawn" | "host-key" | "auth-password" | "auth-key" | "network" | "protocol" | "remote" | "unknown";
+
+/** A classified failure from the local OpenSSH authentication probe. */
+export class SshCheckError extends Error {
+  readonly kind: SshFailureKind;
+  readonly host: string;
+  readonly exitCode: number | null;
+  readonly stderr: string;
+
+  constructor(
+    kind: SshFailureKind,
+    host: string,
+    exitCode: number | null,
+    stderr: string,
+    message?: string,
+    options?: ErrorOptions,
+  ) {
+    super(message ?? `SSH ${host} failed${exitCode === null ? "" : ` (${exitCode})`}: ${stderr.trim()}`.trim(), options);
+    this.name = "SshCheckError";
+    this.kind = kind;
+    this.host = host;
+    this.exitCode = exitCode;
+    this.stderr = stderr;
+  }
+}
+
 export function passwordAuthRequired(stderr: string) {
   if (/permission denied,?\s*please try again/i.test(stderr)) return true;
   const methods = /permission denied\s*\(([^)]*)\)/i.exec(stderr)?.[1] ?? "";
   return methods.split(",").some(method => /password|keyboard-interactive/i.test(method));
 }
 
+export function classifySshFailure(stderr: string, exitCode: number | null = null): SshFailureKind {
+  if (/host key verification failed|remote host identification has changed|offending .* key/i.test(stderr)) return "host-key";
+  if (passwordAuthRequired(stderr)) return "auth-password";
+  if (/permission denied|authentication failed|too many authentication failures|no supported authentication methods/i.test(stderr)) return "auth-key";
+  if (/could not resolve hostname|connection timed out|connection refused|no route to host|network is unreachable|kex_exchange_identification|connection closed by/i.test(stderr)) return "network";
+  if (/no matching .* found|protocol error|invalid format/i.test(stderr)) return "protocol";
+  if (exitCode !== null) return "remote";
+  return "unknown";
+}
+
 function askpass(password: string) {
   const dir = mkdtempSync(pathJoin(tmpdir(), "pi-remote-askpass-"));
   const path = pathJoin(dir, "askpass");
-  writeFileSync(path, "#!/bin/sh\nprintf '%s' \"$PI_REMOTE_SSH_PASSWORD\"\n", { mode: 0o700 });
-  chmodSync(path, 0o700);
+  try {
+    writeFileSync(path, "#!/bin/sh\nprintf '%s' \"$PI_REMOTE_SSH_PASSWORD\"\n", { mode: 0o700 });
+    chmodSync(path, 0o700);
+  } catch (error) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* preserve the original creation error */ }
+    throw error;
+  }
+  let cleaned = false;
   return {
     path,
     env: { ...process.env, DISPLAY: process.env.DISPLAY || "pi-remote-workspace", SSH_ASKPASS: path,
       SSH_ASKPASS_REQUIRE: "force", PI_REMOTE_SSH_PASSWORD: password },
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort during process teardown */ }
+    },
   };
 }
 
 /** Check authentication before starting the remote worker. A password is never sent as a CLI argument. */
-export function checkSsh(w: Workspace, password?: string): Promise<SshAuthCheck> {
-  const helper = password === undefined ? undefined : askpass(password);
+export function checkSsh(w: Workspace, password?: string, options: SshCheckOptions = {}): Promise<SshAuthCheck> {
   return new Promise((ok, fail) => {
+    const timeout = Number.isFinite(options.timeout) && (options.timeout ?? 0) > 0
+      ? options.timeout!
+      : DEFAULT_SSH_CHECK_TIMEOUT;
+    let helper: ReturnType<typeof askpass> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
     let stderr = "";
     let settled = false;
-    const child = spawn("ssh", [...sshArgs(w, password === undefined), "true"], {
-      stdio: ["ignore", "ignore", "pipe"], env: helper?.env,
-    });
-    const finish = (fn: () => void) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (error?: Error, result?: SshAuthCheck) => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      options.signal?.removeEventListener("abort", abort);
       helper?.cleanup();
-      fn();
+      if (error) fail(error);
+      else ok(result!);
     };
-    child.on("error", error => finish(() => fail(error)));
-    child.stderr.on("data", (b: Buffer) => { stderr = (stderr + b.toString()).slice(-1800); });
-    child.on("close", code => finish(() => {
-      if (code === 0) return ok("ready");
-      if (passwordAuthRequired(stderr)) return ok("password");
-      fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
-    }));
+    const terminate = () => {
+      if (!child) return undefined;
+      try { child.kill("SIGTERM"); } catch { /* process may have exited between close and kill */ }
+      return setTimeout(() => {
+        try { child?.kill("SIGKILL"); } catch { /* best effort */ }
+      }, 250);
+    };
+    function stop(error: Error) {
+      if (settled) return;
+      const forceKill = terminate();
+      finish(error);
+      // finish() clears timers that existed before settlement. Install this one
+      // afterwards so a child that ignores SIGTERM is still reaped.
+      killTimer = forceKill;
+    }
+    function abort() {
+      stop(new SshCheckError("cancelled", w.host, null, stderr, `SSH ${w.host} check aborted`));
+    }
+    if (options.signal?.aborted) return stop(new SshCheckError("cancelled", w.host, null, "", `SSH ${w.host} check aborted`));
+    try {
+      helper = password === undefined ? undefined : askpass(password);
+      child = spawn("ssh", [...sshArgs(w, password === undefined), "true"], {
+        stdio: ["ignore", "ignore", "pipe"], env: helper?.env,
+      });
+    } catch (error) {
+      return finish(new SshCheckError("spawn", w.host, null, String(error), `SSH ${w.host} could not start: ${String(error)}`, { cause: error }));
+    }
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) return abort();
+    timer = setTimeout(() => stop(new SshCheckError("timeout", w.host, null, stderr,
+      `SSH ${w.host} check timed out after ${timeout}s`)), Math.min(2_147_483_647, Math.max(1, timeout * 1000)));
+    child.on("error", error => stop(new SshCheckError("spawn", w.host, null, String(error),
+      `SSH ${w.host} failed to start: ${String(error)}`, { cause: error })));
+    child.stderr?.on("data", (b: Buffer) => { stderr = (stderr + b.toString()).slice(-1800); });
+    child.on("close", code => {
+      if (settled) {
+        if (killTimer) clearTimeout(killTimer);
+        return;
+      }
+      if (code === 0) return finish(undefined, "ready");
+      if (passwordAuthRequired(stderr)) return finish(undefined, "password");
+      const kind = classifySshFailure(stderr, code);
+      finish(new SshCheckError(kind, w.host, code, stderr, `SSH ${w.host} (${code}): ${stderr.trim()}`.trim()));
+    });
   });
 }
 
@@ -115,22 +213,33 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
   const payload = JSON.stringify({ op, data, root: w.root });
   return new Promise((ok, fail) => {
     opts.signal?.throwIfAborted();
-    const helper = opts.password === undefined ? undefined : askpass(opts.password);
     const worker = readFileSync(new URL("./worker.py", import.meta.url), "utf8");
     const program = remoteWorkerCommand(worker, w);
-    const child = spawn("ssh", [...sshArgs(w, opts.password === undefined), program], {
-      stdio: "pipe", env: helper?.env,
-    });
+    const helper = opts.password === undefined ? undefined : askpass(opts.password);
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn("ssh", [...sshArgs(w, opts.password === undefined), program], {
+        stdio: "pipe", env: helper?.env,
+      });
+    } catch (error) {
+      helper?.cleanup();
+      fail(error);
+      return;
+    }
     const streaming = op === "shell";
     const chunks: Buffer[] = [];
-    let stderr = "", size = 0, failure: Error | undefined;
-    const stop = (why: string) => { failure ??= Error(why); child.kill("SIGKILL"); };
+    let stderr = "", size = 0, failure: Error | undefined, stdinFailure: Error | undefined;
+    const stop = (why: string) => {
+      failure ??= Error(why);
+      helper?.cleanup();
+      child.kill("SIGKILL");
+    };
     const abort = () => stop("aborted");
     opts.signal?.addEventListener("abort", abort, { once: true });
     const limit = opts.timeout ?? (streaming ? 0 : 30);
     const timer = limit > 0 ? setTimeout(() => stop("timeout:" + limit), Math.min(2147483647, limit * 1000)) : undefined;
-    child.on("error", err => { failure = err; });
-    child.stdin.on("error", err => { failure ??= err; });
+    child.on("error", err => { failure ??= err; helper?.cleanup(); });
+    child.stdin.on("error", err => { stdinFailure ??= err; });
     child.stdout.on("data", (b: Buffer) => {
       if (streaming) opts.onData?.(b);
       else if ((size += b.length) > 32 * 1024 * 1024) stop("Remote response exceeds 32 MiB");
@@ -147,6 +256,7 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
       if (failure) return fail(failure);
       if (streaming) return ok({ exitCode: code });
       if (code !== 0) return fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
+      if (stdinFailure) return fail(stdinFailure);
       try { ok(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
       catch { fail(Error("Invalid remote response. Check ssh login banners or shell startup output.")); }
     });

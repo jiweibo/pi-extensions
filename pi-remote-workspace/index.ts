@@ -13,6 +13,7 @@ import { checkSsh, loadConfig, request, workspace, type Workspace } from "./tran
 
 const marker = "pi-remote-workspace";
 const toolNames = ["read", "write", "edit", "bash"];
+const MAX_PASSWORD_ATTEMPTS = 3;
 const config = () => loadConfig(join(getAgentDir(), "workspaces.json"));
 const passwordCache = new Map<string, string>();
 
@@ -160,7 +161,7 @@ async function connectWorkspace(
   let password = passwords.get(key);
   let auth = await checkSsh(w);
   if (auth === "password") {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < MAX_PASSWORD_ATTEMPTS; attempt++) {
       if (password === undefined) {
         ctx.ui.notify("检测到 SSH 需要密码，请输入。", "info");
         password = await passwordInput(ctx, w.host);
@@ -173,7 +174,7 @@ async function connectWorkspace(
       }
       passwords.delete(key);
       password = undefined;
-      if (attempt < 2) ctx.ui.notify("SSH 密码错误，请重新输入。", "warning");
+      if (attempt < MAX_PASSWORD_ATTEMPTS - 1) ctx.ui.notify("SSH 密码错误，请重新输入。", "warning");
     }
     if (auth !== "ready") throw Error("SSH 密码验证失败，请检查密码或改用 SSH key/ssh-agent。");
   }
