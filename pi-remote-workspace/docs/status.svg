@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="410" height="216" viewBox="0 0 410 216" role="img" aria-labelledby="title">
+  <title id="title">Pi 深色和浅色主题下的 SSH 状态示例。每组依次展示连接中、绑定成功和不可用。</title>
+  <g font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16">
+    <rect width="410" height="104" rx="8" fill="#181a21"/>
+    <text x="20" y="30" fill="#cd9a22">SSH connecting · vllm</text>
+    <text x="20" y="58"><tspan fill="#a798d7" font-weight="bold">SSH vllm</tspan><tspan fill="#7e888e" dx="10">·</tspan><tspan dx="10" fill="#dee0e1">dev-server</tspan><tspan fill="#9da5a9">:/workspace/vllm</tspan></text>
+    <text x="20" y="86" fill="#ea7f81">SSH unavailable · vllm</text>
+    <rect y="112" width="410" height="104" rx="8" fill="#f3f5f8"/>
+    <text x="20" y="142" fill="#8f6802">SSH connecting · vllm</text>
+    <text x="20" y="170"><tspan fill="#7459b4" font-weight="bold">SSH vllm</tspan><tspan fill="#879095" dx="10">·</tspan><tspan dx="10" fill="#3b3f41">dev-server</tspan><tspan fill="#677176">:/workspace/vllm</tspan></text>
+    <text x="20" y="198" fill="#c8253d">SSH unavailable · vllm</text>
+  </g>
+</svg>

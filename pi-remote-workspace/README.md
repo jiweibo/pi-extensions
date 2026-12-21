@@ -11,7 +11,7 @@
 ```bash
 (
   set -eu
-  ref=7faf14a69e52db9f2fa17718e01b497c54b7ca56
+  ref=946ec90c47ddcefeeeef1b63fd0b0da30e91bdd8
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
@@ -87,7 +87,7 @@ ssh dev-server 'true'
 
 ## 日常使用
 
-从常用的本地目录运行 `pi`。在 Pi 里逐行操作，等状态栏出现 `SSH vllm · dev-server` 后，再执行远程命令。
+从常用的本地目录运行 `pi`。在 Pi 里逐行操作，等状态栏出现 `SSH vllm · dev-server:/workspace/vllm` 后，再执行远程命令。
 
 ```text
 /ws vllm
@@ -110,6 +110,18 @@ ssh dev-server 'true'
 | 在终端执行 `pi -c` | 从同一启动目录继续最近保存的 Pi 会话，包含远程工作区绑定 |
 
 **在远端开新对话请用 `/ws --new`。** Pi 原生 `/new` 会回到本地。需要只查看某个工作区的历史会话时，执行 `/ws vllm --resume`，扩展会过滤出工作区名、主机和项目根目录都匹配的会话，选择后直接恢复。Pi 原生 `/resume` 仍然用于查看当前启动目录下的全部会话。恢复后请核对状态栏中的 SSH 目标。
+
+### 识别当前工作区
+
+状态栏一次只显示一种状态。下面是 Pi 深色和浅色主题的示例，实际颜色取决于主题和终端。
+
+![深色和浅色主题下的连接中、已绑定和不可用状态](./docs/status.svg)
+
+- **连接中**使用警告色。切换前的检查失败或取消选择时，状态栏会恢复原工作区。
+- **已绑定**用主题强调色加粗 `SSH 工作区名`，后面显示主机和远端项目根目录。窗口较窄时，Pi 从右侧截断。这个标记表示当前工具的执行目标，不持续探测网络。
+- **不可用**使用错误色。恢复会话时无法验证工作区，工具会保持禁用。检查配置和连接后执行 `/reload`。
+
+切回本地后，SSH 标记消失。无需配置颜色或安装额外字体。
 
 ### 中断远端任务
 
