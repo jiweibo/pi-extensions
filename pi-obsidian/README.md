@@ -1,4 +1,4 @@
-# Pi Obsidian 0.3.0
+# Pi Obsidian 0.3.1
 
 把 Pi 的回答、对话记录或 AI 总结保存到本机 Obsidian 笔记库。输入 `/obsidian` 即可查看本地推荐目录，按 Enter 确认保存，按 Esc 取消。只有显式指定 `--to 目录` 才会跳过选择菜单。使用 [Remote Workspace](../pi-remote-workspace/) 时可以留在 SSH 工作区。
 
@@ -6,7 +6,7 @@
 
 在存放 Vault 的 Mac 上运行 Pi。扩展只需一个 TypeScript 文件，但必须安装并启用 Obsidian CLI，不需要额外的 Obsidian 插件或常驻服务。已用 Pi 1.10.0 测试。
 
-以下命令安装固定版本 0.3.0，也适用于升级。已有 `index.ts` 时会询问是否覆盖。如果你修改过源码，请先备份。
+以下命令安装固定版本 0.3.1，也适用于升级。已有 `index.ts` 时会询问是否覆盖。如果你修改过源码，请先备份。更新后在 Pi 中执行 `/reload`。
 
 ```bash
 (
@@ -15,7 +15,7 @@
   mkdir -p "$dir"
   tmp=$(mktemp "$dir/.index.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/f415acfdcacfac658d3eeba6c91857d8ca8399a7/pi-obsidian/index.ts -o "$tmp"
+  curl -fsSL https://raw.githubusercontent.com/jiweibo/pi-extensions/eb613e946c297d560f4e86d1bca012079b6c5b65/pi-obsidian/index.ts -o "$tmp"
   mv -i "$tmp" "$dir/index.ts"
 )
 ```
@@ -25,26 +25,27 @@
 
 ## 配置
 
-扩展只通过 Obsidian CLI 的 `eval` 命令读取当前活动 Vault。请完成以下准备：
-
-1. 安装支持 CLI 的 Obsidian 桌面版。
-2. 在 Obsidian 设置中启用命令行界面。
-3. 保持 Obsidian 运行，并在终端确认 `obsidian` 命令可以执行。
-4. 如果需要 `/obsidian --summary`，安装用户级 `obsidian-markdown` skill，并在 Pi 中执行 `/reload`。
-
-可以用下面的命令快速检查 CLI 是否能返回当前 Vault：
+在 Obsidian 桌面版的「设置 → 通用」中启用 [命令行界面](https://help.obsidian.md/cli)，按提示注册 CLI，打开目标笔记库。在**启动 Pi 的 Mac 终端**中执行下面两条命令。使用 `/ws` 时，Pi 里的 `!` 命令在远端运行，请在 Mac 上另开一个终端检查。
 
 ```bash
-obsidian eval 'code=JSON.stringify({path: app.vault?.adapter?.basePath})'
+command -v obsidian
+obsidian vault info=path
 ```
 
-Pi 会从 CLI 读取 Vault 根目录和 Obsidian 的新建文件位置设置，默认目录会跟随 `newFileLocation` 和 `newFileFolderPath`。CLI 不可用、Obsidian 未运行或没有活动 Vault 时，扩展会停止并提醒安装 CLI 和 `obsidian-markdown` skill，不会写入其他目录。
+第一条应显示 CLI 的位置，第二条应显示目标 Vault 的绝对路径。确认后即可用 `/obsidian` 和 `/obsidian --log`。只有 [AI 总结](#启用-ai-总结) 需要用户级 `obsidian-markdown`。
 
-如果 `obsidian` 不在 `PATH`，可以设置 `OBSIDIAN_CLI` 指向可执行文件路径。这个变量只用于定位 CLI，不提供 Vault 配置，也不能替代 Obsidian CLI。
+扩展通过本机 `obsidian vault info=path` 定位 Vault，再尝试用 `eval` 读取新建文件的默认目录。若 `eval` 不可用、超时或返回格式无法识别，仍会显示目录菜单，默认位置为 `Pi/<工作区名>`。若两次查询指向不同的 Vault，扩展会停止保存，请确认目标库后重试。
 
-默认目录会在基础目录后加上工作区名，例如 `Pi/local` 或 `Pi/vllm`。显式指定 `--to` 时，路径从 Vault 根目录开始，不再附加默认目录和工作区名。
+默认目录会在基础目录后加上工作区名，例如 `Pi/local` 或 `Pi/vllm`。显式指定 `--to` 时跳过 `eval`，路径从 Vault 根目录开始，不再附加默认目录和工作区名。
 
 **验证安装**时，启动 Pi 或执行 `/reload`。等 Pi 完成一次回答后，输入 `/obsidian 测试笔记`。在目录菜单按 Esc 可退出且不写文件，选中目录后按 Enter 则保存并显示相对路径。
+
+### 终端能查到 Vault，但 Pi 仍报错
+
+- 如果出现旧版的「未找到可用的 Obsidian CLI 或活动 Vault」提示，请用上面的命令更新并执行 `/reload`。0.3.0 依赖 `eval` 返回单行 JSON，即使能查到 Vault 路径也可能误报。
+- 如果 Pi 找不到 CLI，请检查启动 Pi 的终端或 tmux 会话是否继承了正确的 `PATH`。macOS 上扩展会在找不到 `obsidian` 时依次检查 `/usr/local/bin/obsidian` 和应用内的 `/Applications/Obsidian.app/Contents/MacOS/obsidian-cli`。
+- 如果使用自定义路径，可用 `OBSIDIAN_CLI="$(command -v obsidian)" pi` 启动 Pi，前提是第一条检查命令返回可执行文件的绝对路径。显式设置的 `OBSIDIAN_CLI` 优先于其他路径。修改环境变量后需要重新启动 Pi。
+- 如果路径为空、存在歧义或本机无法访问目录，请检查目标库是否已打开、Mac 终端是否有权访问该目录。扩展不会根据 `obsidian.json`、`OBSIDIAN_VAULT` 或远端项目路径猜测目标库。
 
 ## 使用
 
