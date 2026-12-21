@@ -3,9 +3,13 @@ import base64
 import hashlib
 import json
 import os
+import select
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 MAX_FILE = 16 * 1024 * 1024
@@ -66,6 +70,59 @@ def put(path, data, expected=None):
                 temp.unlink()
 
 
+def stop_group(proc):
+    # Keep the leader unreaped until after KILL. Its PID cannot be reused
+    # while we still need the group ID, even if only a grandchild ignores TERM.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        time.sleep(0.75)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=1)
+
+
+def run_shell(command):
+    cancelled = False
+
+    def cancel(*_):
+        nonlocal cancelled
+        cancelled = True
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, cancel)
+    # Only the worker reads the SSH input. A close before launch cancels too.
+    if cancelled or select.select([0], [], [], 0)[0]:
+        return 130
+    proc = subprocess.Popen(["bash", "-c", command], start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        # Pi consumes a single combined stream. Keep watching stdin even when
+        # output is backpressured or the shell has left a child holding the pipe.
+        pending = b""
+        while not cancelled:
+            readers = [0]
+            if not pending and not proc.stdout.closed:
+                readers.append(proc.stdout)
+            ready, writable, _ = select.select(readers, [1] if pending else [], [], 0.1)
+            if 0 in ready or cancelled:
+                break
+            if proc.stdout in ready:
+                pending = memoryview(os.read(proc.stdout.fileno(), 65536))
+                if not pending:
+                    proc.stdout.close()
+            if writable:
+                written = os.write(1, pending[:select.PIPE_BUF])
+                pending = pending[written:]
+            if proc.stdout.closed and proc.poll() is not None:
+                return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+        return 130
+    finally:
+        if proc.returncode is None:
+            stop_group(proc)
+        proc.stdout.close()
+
+
 def main(req):
     op, data = req["op"], req["data"]
     os.chdir(req["root"])
@@ -75,7 +132,7 @@ def main(req):
     if op == "probe":
         return project_context(root)
     if op == "shell":
-        os.execlp("bash", "bash", "-c", data["command"])
+        sys.exit(run_shell(data["command"]))
     if op not in ("ls", "read", "write"):
         raise ValueError("Unknown operation")
     path = inside(root, data["path"])
@@ -101,7 +158,8 @@ def main(req):
 
 
 try:
-    print(json.dumps(main(json.load(sys.stdin))))
+    # A JSON line for shell requests, or the complete JSON at EOF for file operations.
+    print(json.dumps(main(json.loads(sys.stdin.buffer.readline().decode("utf-8")))))
 except Exception as e:
     print("SSH workspace:", e, file=sys.stderr)
     sys.exit(1)

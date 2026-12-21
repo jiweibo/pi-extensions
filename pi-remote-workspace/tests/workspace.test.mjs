@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   checkSsh, classifySshFailure, SshCheckError, loadConfig, passwordAuthRequired,
@@ -41,7 +43,9 @@ writeExe("ssh", 'echo request >> "$HOME/requests"\n' +
   '  [[ "$($SSH_ASKPASS Password:)" == correct ]] && exit 0\n' +
   '  echo "Permission denied (publickey,password)." >&2; exit 255\n' +
   'fi\n' +
-  'if [[ "$SSH_TEST_MODE" == check-timeout || "$SSH_TEST_MODE" == check-abort ]]; then sleep 10; exit 0; fi\n' +
+  'if [[ "$SSH_TEST_MODE" == check-timeout || "$SSH_TEST_MODE" == check-abort ]]; then exec sleep 10; fi\n' +
+  'if [[ "$SSH_TEST_MODE" == ignore-eof ]]; then echo STALLED; exec sleep 15; fi\n' +
+  'if [[ "$SSH_TEST_MODE" == delayed-start ]]; then sleep .2; fi\n' +
   'if [[ "$SSH_TEST_MODE" == host-key ]]; then echo "Host key verification failed." >&2; exit 255; fi\n' +
   'if [[ "$SSH_TEST_MODE" == network ]]; then echo "ssh: connect to host offline port 22: Connection refused" >&2; exit 255; fi\n' +
   '[[ "${@: -2:1}" == offline ]] && exit 255\n' +
@@ -294,6 +298,121 @@ test("timeout and abort reject without retry", async () => {
   await assert.rejects(request(a,"shell",{command:"sleep 1"},{timeout:.05}),/timeout/);
   await assert.rejects(request(a,"probe",{},{signal:AbortSignal.abort()}),/abort/i);
 });
+
+// Inspect only PIDs printed by our synthetic jobs. An orphan may be a zombie
+// until init reaps it, but a sleeping or running process still owns resources.
+function running(pid) {
+  assert.ok(Number.isInteger(pid) && pid > 1);
+  const ps = spawnSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
+  if (ps.error) throw ps.error;
+  assert.ok(ps.status === 0 || ps.status === 1, ps.stderr);
+  return ps.status === 0 && !ps.stdout.trim().startsWith("Z");
+}
+
+async function assertStopped(...pids) {
+  for (let i = 0; i < 20 && pids.some(running); i++) await delay(25);
+  for (const pid of pids) assert.equal(running(pid), false, "still alive: " + pid);
+}
+
+test("Esc stops the leader and a TERM-resistant child but preserves a concurrent command", async () => {
+  const before = requestCount();
+  const keep = new AbortController();
+  const ready = Promise.withResolvers();
+  const other = bash.exec('echo $$; for i in {1..300}; do [[ -f release ]] && exit 23; sleep .05; done', tmp,
+    { signal: keep.signal, onData: b => ready.resolve(Number(b.toString().trim())) });
+  try {
+    const otherPid = await Promise.race([ready.promise, other.then(() => assert.fail("peer exited early"))]);
+    const controller = new AbortController();
+    let output = "";
+    const command = `trap 'echo graceful > term; exit 0' TERM
+      bash -c 'trap "" TERM; echo "PIDS $PPID $$"; exec sleep 15' &
+      wait`;
+    const task = request(a, "shell", {command}, {
+      password: "synthetic-only", signal: controller.signal, timeout: 5,
+      onData: b => { output += b; if (output.includes("\n")) controller.abort(); },
+    });
+    await assert.rejects(task, {message:"aborted"});
+    const match = output.match(/PIDS (\d+) (\d+)/);
+    assert.ok(match, output);
+    assert.doesNotMatch(output, /未确认/);
+    await assertStopped(Number(match[1]), Number(match[2]));
+    assert.equal(readFileSync(join(root, "term"), "utf8").trim(), "graceful");
+    assert.equal(existsSync(lastMockAskpass()), false);
+    assert.ok(running(otherPid));
+    writeFileSync(join(root, "release"), "");
+    assert.equal((await other).exitCode, 23);
+    assert.equal(requestCount() - before, 2, "cancellation opens no extra SSH connection");
+  } finally {
+    keep.abort();
+    await other.catch(() => {});
+  }
+});
+
+test("a timeout still stops a background writer after its shell has exited", async () => {
+  let output = "";
+  const command = `bash -c 'trap "" TERM; echo $$; exec sleep 15' & exit 7`;
+  await assert.rejects(bash.exec(command, tmp, {timeout: 1, onData: b => output += b}), {message:"timeout:1"});
+  await assertStopped(Number(output.trim()));
+});
+
+test("an aborted shell with closed output cannot leave a silent process", async () => {
+  const controller = new AbortController();
+  let output = "";
+  const task = bash.exec("echo $$; exec sleep 15 >/dev/null 2>&1", tmp, {
+    signal: controller.signal, timeout: 5,
+    onData: b => { output += b; setTimeout(() => controller.abort(), 150); },
+  });
+  await assert.rejects(task, {message:"aborted"});
+  await assertStopped(Number(output.trim()));
+});
+
+test("the worker handles channel EOF even if the SSH client stops reading output", async () => {
+  const worker = spawn("python3", ["-I", "worker.py"], {stdio:"pipe", timeout: 5000, killSignal:"SIGKILL"});
+  const exit = once(worker, "exit");
+  const marker = join(root, "producer.pid");
+  const command = 'trap "" TERM; echo $$ > producer.pid; exec head -c 16000000 /dev/zero';
+  worker.stdin.write(JSON.stringify({op:"shell", root, data:{command}}) + "\n");
+  // Leave stdout paused until its buffer fills, then cancel on stdin alone.
+  await once(worker.stdout, "readable");
+  await delay(100);
+  worker.stdin.end();
+  assert.deepEqual(await exit, [130, null]);
+  await assertStopped(Number(readFileSync(marker, "utf8")));
+});
+
+test("a pre-aborted shell never connects and a late worker skips a cancelled request", async () => {
+  const before = requestCount();
+  const command = "touch too-late";
+  await assert.rejects(request(a, "shell", {command}, {signal: AbortSignal.abort()}), /abort/i);
+  assert.equal(requestCount(), before);
+  setSshTestMode("delayed-start");
+  await assert.rejects(request(a, "shell", {command}, {timeout: .05}), {message:"timeout:0.05"});
+  assert.ok(!existsSync(join(root, "too-late")));
+});
+
+test("a stuck SSH channel has a bounded fallback and reports unconfirmed cleanup", async () => {
+  setSshTestMode("ignore-eof");
+  const controller = new AbortController();
+  const started = Date.now();
+  let output = "";
+  await assert.rejects(request(a, "shell", {command: "true"}, {
+    signal: controller.signal, password: "synthetic-only", timeout: 5,
+    onData: b => { output += b; controller.abort(); },
+  }), {message:"aborted"});
+  assert.match(output, /STALLED[\s\S]*未确认/);
+  assert.ok(Date.now() - started < 6000);
+  assert.equal(existsSync(lastMockAskpass()), false);
+});
+
+test("shell stdin is EOF, multiline commands and large combined output keep their exit status", async () => {
+  const chunks = [];
+  const command = "if read -r line; then exit 99; fi\nprintf 'err\\n' >&2\nhead -c 200000 /dev/zero\nexit 19";
+  const result = await bash.exec(command, tmp, {timeout: 4, onData: b => chunks.push(b)});
+  assert.equal(result.exitCode, 19);
+  assert.deepEqual(Buffer.concat(chunks), Buffer.concat([Buffer.from("err\n"), Buffer.alloc(200000)]));
+  assert.equal((await request(a, "shell", { command: "kill -TERM $$" })).exitCode, 143);
+});
+
 test("remote @ path completion with spaces, Unicode and no local fallback", async () => {
   mkdirSync(join(root, "子目录"), {recursive:true});
   writeFileSync(join(root,"子目录/a b.txt"),"remote");

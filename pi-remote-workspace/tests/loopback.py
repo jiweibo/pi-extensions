@@ -36,8 +36,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if 2 <= i <= len(CALLS) + 1:
-            name, args = CALLS[i-2]
+        if 2 <= i <= len(CALLS) + 1 or i == 16:
+            name, args = ("bash", {"command": "bash interrupt.sh model"}) if i == 16 else CALLS[i-2]
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function",
                      "id": "call_" + str(i), "function": {"name": name, "arguments": json.dumps(args)}}]}
         else:
@@ -103,6 +103,12 @@ def run(d, mode, port):
     (a/"demo.txt").write_text("on A")
     (b/"agents.md").write_text("RULE_REMOTE_B")
     (b/"MEMORY.md").write_text("NOTES_B_ORIGINAL")
+    (b/"interrupt.sh").write_text("""\
+trap 'echo TERM > "$1.term"; exit 0' TERM
+echo $$ > "$1.leader"
+bash -c 'trap "" TERM; echo $$ > "$1.child"; echo READY_"$1"; exec sleep 15' bash "$1" &
+wait
+""")
 
     # OpenSSH normally gets a user's home from passwd, even when HOME is set.
     # Route the real client through the fixture config without touching ~/.ssh.
@@ -151,6 +157,27 @@ export default function(pi) {
             assert value in messages, value
         for value in absent:
             assert value not in messages, value
+
+    def interrupt(source, text):
+        send(text)
+        expect("READY_" + source)
+        leader, child = [int((b/f"{source}.{kind}").read_text()) for kind in ("leader", "child")]
+        assert os.getpgid(leader) == os.getpgid(child) == leader
+        p.send("\x1b")
+        # A reparented zombie is dead and cannot hold a GPU context.
+        def running(pid):
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0] != "Z"
+            except FileNotFoundError:
+                return False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (running(leader) or running(child)):
+            time.sleep(.05)
+        assert not running(leader) and not running(child), f"{source}: live process after Esc"
+        assert (b/f"{source}.term").read_text().strip() == "TERM"
+        time.sleep(.4)
+        send(f'!echo AFTER_{source}_$(basename "$PWD")')
+        expect(f"AFTER_{source}_remote B")
 
     p = start()
     try:
@@ -281,6 +308,8 @@ export default function(pi) {
         verify("FRESH_RULE_B", "fresh chat on B", absent=["FRESH_NOTES_B", "NOTES_B_RESUMED"])
         send('!echo RESTORED_$(basename "$PWD")')
         expect("RESTORED_remote B")
+        interrupt("manual", "!bash interrupt.sh manual")
+        interrupt("model", "run the interrupt fixture")
         target.unlink()
         send("/reload")
         expect("SSH unavailable")
@@ -290,8 +319,8 @@ export default function(pi) {
         expect(str(local))
         send("/quit")
         p.expect(pexpect.EOF)
-        assert len(SEEN) == 15
-        print("PASS", mode, "resume, --new, refreshed rules and memory, SSH failure and changed config")
+        assert len(SEEN) == 16
+        print("PASS", mode, "resume, --new, rules, SSH failure, changed config and Esc for ! and bash")
     finally:
         p.close(force=True)
 
