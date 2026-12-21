@@ -1,6 +1,6 @@
 # Pi Obsidian 测试
 
-以下命令均从仓库根目录执行。测试使用临时 HOME、临时 Vault 和模拟模型，不用个人 API Key 或真实笔记。交互测试通过临时 `obsidian` CLI 返回 Vault，不使用 `OBSIDIAN_VAULT` 或 `obsidian.json`。
+以下命令均从仓库根目录执行。测试使用临时 Vault 和模拟模型，不用个人 API Key 或真实笔记。交互测试使用临时 HOME 和模拟的本机 `obsidian vault info=path`，不使用 `OBSIDIAN_VAULT` 或 `obsidian.json`。先禁用模拟的 `eval`，验证没有格式技能时 `--log` 能正常保存。进入 SSH 工作区后再次验证对话只写入本机 Vault。
 
 ## 交互与 SSH
 
@@ -41,4 +41,10 @@ python3 pi-obsidian/tests/test_ui.py --mode fullscreen --ssh
 )
 ```
 
-覆盖 CLI 返回值解析、活动 Vault 发现、CLI 不可用时的安装提示、分支过滤、上下文编辑、目录推荐排序、无匹配时的选择、手动输入、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。
+覆盖 macOS CLI 查找顺序、带前缀或引号的 JSON、原生命令超时、退出码为零的报错、多个路径、两次查询间切换 Vault、`eval` 失败回退及 `--to` 跳过设置查询。还会检查分支过滤、上下文编辑、目录推荐排序、手动输入、路径边界、符号链接、同名文件保护、独立模型请求、模型报错和过期结果丢弃。
+
+## Mac 实机检查
+
+1. 在本机终端运行 `command -v obsidian` 和 `obsidian vault info=path`，确认后者指向测试库。
+2. 在同一终端启动 Pi，完成一轮对话，执行 `/obsidian --log`。确认目录菜单出现，按 Esc 应不写入文件。
+3. 用 `/ws` 切到测试工作区，完成一轮对话后再次执行 `/obsidian --log`，选中默认目录保存。检查 Mac 测试库中的 Markdown 和工作区名称，确认远端没有新增笔记。

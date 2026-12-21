@@ -1,10 +1,10 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import register, { dialogue, discoverVault, parseObsidianCliState } from "../index.ts";
+import register, { cliCandidates, dialogue, discoverVault, parseObsidianCliState } from "../index.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "pi-obsidian-"));
 const old = process.env.PI_CODING_AGENT_DIR;
@@ -12,7 +12,13 @@ const oldCli = process.env.OBSIDIAN_CLI;
 const oldTestVault = process.env.PI_TEST_VAULT;
 const oldTestFolder = process.env.PI_TEST_FOLDER;
 const cli = join(tmp, "obsidian-cli");
-writeFileSync(cli, '#!/bin/sh\nprintf \'{"path":"%s","newFileLocation":"folder","newFileFolderPath":"%s"}\\n\' "$PI_TEST_VAULT" "$PI_TEST_FOLDER"\n');
+writeFileSync(cli, `#!/bin/sh
+case "$*" in
+  "vault info=path") printf '%s\\n' "$PI_TEST_VAULT" ;;
+  "eval code="*) printf '=> {"path":"%s","newFileLocation":"folder","newFileFolderPath":%s}\\n' "$PI_TEST_VAULT" "$PI_TEST_FOLDER" ;;
+  *) exit 2 ;;
+esac
+`);
 chmodSync(cli, 0o700);
 process.env.PI_CODING_AGENT_DIR = tmp;
 process.env.OBSIDIAN_CLI = cli;
@@ -41,7 +47,7 @@ const read = file => readFileSync(file, "utf8");
 function fixture(branch = [user("Question"), reply("Result")], markers = []) {
   const vault = mkdtempSync(join(tmp, "Vault with spaces "));
   process.env.PI_TEST_VAULT = vault;
-  process.env.PI_TEST_FOLDER = "Pi";
+  process.env.PI_TEST_FOLDER = JSON.stringify("Pi");
   const notices = [], requests = [], menus = [], events = {};
   const skill = { name: "skill:obsidian-markdown", source: "skill", sourceInfo: { path: guide, scope: "user" } };
   let command;
@@ -108,29 +114,118 @@ test("parses the JSON result emitted by Obsidian eval", () => {
   assert.equal(parseObsidianCliState("not json"), undefined);
 });
 
-test("uses the active Vault returned by the CLI without obsidian.json", async () => {
-  const vault = mkdtempSync(join(tmp, "CLI Vault "));
-  const found = await discoverVault(async () => JSON.stringify({
-    path: vault, newFileLocation: "folder", newFileFolderPath: "技术/记录",
-  }));
+test("eval accepts prefixed and quoted JSON, never JSON from an error", () => {
+  const state = { path: "/tmp/My Vault", newFileLocation: "folder", newFileFolderPath: "技术" };
+  const json = JSON.stringify(state);
+  for (const result of [json, JSON.stringify(json)]) {
+    assert.deepEqual(parseObsidianCliState("Ready\r\n\x1b[32m=> " + result + "\x1b[0m\r\n"), state);
+  }
+  assert.equal(parseObsidianCliState("Error: " + json), undefined);
+  assert.equal(parseObsidianCliState(json + "\nError: not ready"), undefined);
+});
+
+test("uses the native path and applies settings only from the same Vault", async () => {
+  const vault = realpathSync(mkdtempSync(join(tmp, "CLI 笔记 Vault ")));
+  const calls = [];
+  const found = await discoverVault(async args => {
+    calls.push(args);
+    if (args[0] === "vault") return "2026-02-10 21:58:49 Loading updated app package /private/x\r\n" + vault + "\r\n";
+    return "=> " + JSON.stringify({path: vault, newFileLocation: "folder", newFileFolderPath: "技术/记录"});
+  });
+  assert.deepEqual(calls[0], ["vault", "info=path"]);
+  assert.equal(calls[1][0], "eval");
   assert.deepEqual(found, { root: vault, folder: "技术/记录" });
+  await assert.rejects(discoverVault(async ([name]) => name === "vault" ? vault : JSON.stringify({path: tmp})), /路径不一致/);
 });
 
-test("requires Obsidian CLI and gives setup guidance when it is unavailable", async () => {
-  await assert.rejects(() => discoverVault(async () => { throw Error("CLI unavailable"); }),
-    /安装并启用 Obsidian CLI.*obsidian-markdown skill/);
+test("macOS discovery respects explicit overrides and checks the registered and bundled CLI after PATH", () => {
+  assert.deepEqual(cliCandidates("darwin", "/custom path/obsidian"), ["/custom path/obsidian"]);
+  assert.deepEqual(cliCandidates("darwin", ""), ["obsidian", "/usr/local/bin/obsidian",
+    "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli"]);
+  assert.deepEqual(cliCandidates("linux", ""), ["obsidian"]);
 });
 
-test("does not fall back to OBSIDIAN_VAULT when the CLI is unavailable", async () => {
+test("optional eval errors and timeouts cannot block a known Vault", async () => {
+  const root = realpathSync(tmp);
+  for (const response of ["", "Error: unavailable", "invalid json", null]) {
+    const found = await discoverVault(async ([cmd]) => {
+      if (cmd === "vault") return root;
+      if (response === null) throw Error("timed out");
+      return response;
+    });
+    assert.deepEqual(found, { root, folder: "Pi" });
+  }
+});
+
+test("empty, ambiguous and inaccessible paths fail closed without eval, even for exit zero", async () => {
+  for (const value of ["", "Error: no vault", "relative", "/", tmp + "\n" + tmp, tmp + "/missing", "Error: failed\n" + tmp]) {
+    let calls = 0;
+    await assert.rejects(discoverVault(async () => { calls++; return value; }), /Vault 路径/);
+    assert.equal(calls, 1);
+  }
+});
+
+test("a missing or non-executable CLI cannot fall back to OBSIDIAN_VAULT or trigger a summary", async () => {
   const previous = process.env.OBSIDIAN_VAULT;
   process.env.OBSIDIAN_VAULT = tmp;
   try {
-    await assert.rejects(() => discoverVault(async () => { throw Error("CLI unavailable"); }),
-      /安装并启用 Obsidian CLI/);
+    const f = fixture();
+    process.env.OBSIDIAN_CLI = join(tmp, "missing-cli");
+    await f.run("--log");
+    assert.match(f.notices.at(-1).message, /找不到 OBSIDIAN_CLI/);
+    process.env.OBSIDIAN_CLI = guide;
+    await f.run("--summary");
+    assert.match(f.notices.at(-1).message, /无权执行/);
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(readdirSync(f.vault), []);
   } finally {
+    process.env.OBSIDIAN_CLI = cli;
     if (previous === undefined) delete process.env.OBSIDIAN_VAULT;
     else process.env.OBSIDIAN_VAULT = previous;
   }
+});
+
+test("native path failures stop before writing or requesting the model, with no raw CLI output", async () => {
+  const f = fixture();
+  const script = join(tmp, "failed-cli");
+  process.env.OBSIDIAN_CLI = script;
+  try {
+    for (const [command, diagnostic] of [
+      ['echo "Error: PRIVATE" >&2; exit 1', /调用失败/],
+      ['echo "Error: PRIVATE"', /未返回唯一/],
+      ['exec sleep 12', /响应超时/],
+    ]) {
+      writeFileSync(script, "#!/bin/sh\n" + command + "\n", { mode: 0o700 });
+      await f.run("--summary");
+      assert.match(f.notices.at(-1).message, diagnostic);
+      assert.doesNotMatch(f.notices.at(-1).message, /PRIVATE|obsidian-markdown/);
+    }
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(readdirSync(f.vault), []);
+  } finally { process.env.OBSIDIAN_CLI = cli; }
+});
+
+test("remote --log uses the local native path without skill or eval, --to skips eval entirely", async () => {
+  const f = fixture(undefined, [remote("vllm")]);
+  f.skill.sourceInfo.scope = "project";
+  const script = join(tmp, "path-only");
+  writeFileSync(script, `#!/bin/sh
+case "$*" in
+  "vault info=path") echo "$PI_TEST_VAULT" ;;
+  "eval code="*) echo "attempt" >> "$0.calls"; echo "Error: disabled"; exit 1 ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  process.env.OBSIDIAN_CLI = script;
+  try {
+    await f.run("--log Record");
+    assert.match(read(join(f.vault, "Pi/vllm/Record.md")), /Question/);
+    await f.run("--log --to Notes Direct");
+    assert.match(read(join(f.vault, "Notes/Direct.md")), /Result/);
+    assert.equal(read(script + ".calls"), "attempt\n");
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.menus.length, 1);
+  } finally { process.env.OBSIDIAN_CLI = cli; }
 });
 
 test("last answer preserves Markdown, exclusive creation never overwrites even a symlink", async () => {
@@ -151,7 +246,7 @@ test("last answer preserves Markdown, exclusive creation never overwrites even a
 
 test("log is chronological and scoped to the current branch and workspace", async () => {
   const f = fixture([user("first"),reply("second"),user("third")],[remote("vllm")]);
-  process.env.PI_TEST_FOLDER = "开发/记录";
+  process.env.PI_TEST_FOLDER = JSON.stringify("开发/记录");
   await f.run("--log GDN 复盘.md");
   const note = read(join(f.vault,"开发/记录/vllm/GDN 复盘.md"));
   assert.match(note,/workspace: "vllm"/);
@@ -330,7 +425,7 @@ test("titles are filenames, including long UTF-8 titles and attempted directory 
 test("unsafe paths and malformed workspace markers cannot escape the Vault", async () => {
   const f = fixture();
   for (const folder of ["../out","notes/../../out","/tmp",".obsidian","hidden/.sync","bad\\dir"]) {
-    process.env.PI_TEST_FOLDER = folder;
+    process.env.PI_TEST_FOLDER = JSON.stringify(folder);
     await f.run();
     assert.equal(f.notices.at(-1).level,"error");
   }
