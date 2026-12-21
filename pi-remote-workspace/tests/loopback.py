@@ -1,10 +1,11 @@
 """Optional Linux integration check. Temporary sshd (loopback only) + mock model + actual Pi CLI."""
 import contextlib
-import pwd
 import http.server
 import json
 import os
 from pathlib import Path
+import pwd
+import re
 import shlex
 import shutil
 import socket
@@ -123,6 +124,8 @@ wait
     config = {"a": {"host": "loopA", "root": str(a)}, "b": {"host": "loopB", "root": str(b)}}
     target = agent/"workspaces.json"
     target.write_text(json.dumps(config))
+    theme = "dark" if mode == "regular" else "light"
+    (agent/"settings.json").write_text(json.dumps({"theme": theme}))
     (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
         "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions", "apiKey": "test-only",
         "models": [{"id": "test"}]}}}))
@@ -149,6 +152,16 @@ export default function(pi) {
     def expect(text):
         p.expect_exact(text)
         print("OK", text, flush=True)
+        time.sleep(.45)
+
+    def expect_workspace(name, narrow=False):
+        # Match the styled footer, not a notification or an echoed command.
+        sgr = r"(?:\x1b\[[0-9;]*m)+"
+        host = config[name]["host"]
+        root = config[name]["root"]
+        path = re.escape(":" + root) if not narrow else r":/tmp/[^ \x1b]*" + sgr + r"\.\.\."
+        p.expect(r"\x1b\[1m\x1b\[38;[0-9;]+mSSH " + name + sgr + " · " + sgr + host + sgr + path)
+        print("OK", theme, "SSH", name, host, "24 cols" if narrow else "140 cols", flush=True)
         time.sleep(.45)
 
     def verify(*included, absent):
@@ -186,7 +199,11 @@ export default function(pi) {
         expect("SYNTHETIC_REPLY_1")
         verify("RULE_LOCAL", absent=["RULE_REMOTE_A", "RULE_REMOTE_B"])
         send("/ws a")
-        expect("SSH a · loopA")
+        expect_workspace("a")
+        p.setwinsize(36, 24)
+        expect_workspace("a", narrow=True)
+        p.setwinsize(36, 140)
+        expect_workspace("a")
         p.send("@dem")
         expect("demo.txt")
         p.send("\x1b")
@@ -204,9 +221,9 @@ export default function(pi) {
             assert request["messages"][-1]["content"] == "changed\n"
 
         send("/ws b")
-        expect("SSH b · loopB")
-        send("!pwd")
-        expect(str(b))
+        expect_workspace("b")
+        send('!echo WORKER_PWD="$PWD"')
+        expect("WORKER_PWD=" + str(b))
         send("remember PROJECT_B")
         expect("SYNTHETIC_REPLY_7")
         verify("RULE_REMOTE_B", "agents.md", "NOTES_B_ORIGINAL", "remember PROJECT_B",
@@ -215,7 +232,7 @@ export default function(pi) {
         (a/"AGENTS.md").write_text("NEW_RULE_A")
         (a/"MEMORY.md").write_text("NOTES_A_UPDATED")
         send("/ws a")
-        expect("SSH a · loopA")
+        expect_workspace("a")
         send("return A")
         expect("SYNTHETIC_REPLY_8")
         verify("NEW_RULE_A", "NOTES_A_UPDATED", "remember PROJECT_A", "pi-generated.txt", "return A",
@@ -231,7 +248,7 @@ export default function(pi) {
                absent=["NEW_RULE_A", "RULE_REMOTE_B", "remember PROJECT_A", "remember PROJECT_B", "NOTES_"])
 
         send("/ws b")
-        expect("SSH b · loopB")
+        expect_workspace("b")
         send("remember again")
         expect("SYNTHETIC_REPLY_10")
         verify("remember PROJECT_B", "RULE_REMOTE_B", absent=["remember LOCAL", "remember PROJECT_A"])
@@ -241,7 +258,7 @@ export default function(pi) {
         assert p.exitstatus == 0
         (b/"MEMORY.md").write_text("NOTES_B_RESUMED")
         p = start("-c")
-        expect("SSH b · loopB")
+        expect_workspace("b")
         send("resumed")
         expect("SYNTHETIC_REPLY_11")
         verify("remember PROJECT_B", "RULE_REMOTE_B", "NOTES_B_RESUMED", "remember again",
@@ -253,21 +270,23 @@ export default function(pi) {
         (b/"agents.md").write_text("FRESH_RULE_B")
         (b/"MEMORY.md").write_text("FRESH_NOTES_B")
         send("/ws --new")
-        expect("SSH b · loopB")
-        send("!pwd")
-        expect(str(b))
+        # A previous frame can still contain the same ready label.
+        p.expect_exact("SSH connecting · b")
+        expect_workspace("b")
+        send('!echo WORKER_PWD="$PWD"')
+        expect("WORKER_PWD=" + str(b))
         send("fresh chat on B")
         expect("SYNTHETIC_REPLY_12")
         verify("FRESH_RULE_B", "FRESH_NOTES_B", "fresh chat on B",
                absent=["remember PROJECT_B", "remember again", "NOTES_B_RESUMED", "RULE_REMOTE_B", "NOTES_A_UPDATED"])
         send("/ws a --new")
-        expect("SSH a · loopA")
+        expect_workspace("a")
         send("fresh chat on A")
         expect("SYNTHETIC_REPLY_13")
         verify("NEW_RULE_A", "NOTES_A_UPDATED", "fresh chat on A",
                absent=["remember PROJECT_A", "pi-generated.txt", "FRESH_NOTES_B", "fresh chat on B", "DETAIL_ON_DEMAND"])
         send("/ws b")
-        expect("SSH b · loopB")
+        expect_workspace("b")
         send("resume fresh B")
         expect("SYNTHETIC_REPLY_14")
         verify("FRESH_RULE_B", "FRESH_NOTES_B", "fresh chat on B",
@@ -294,7 +313,7 @@ export default function(pi) {
         # The same alias must not silently rebind an old session to a new root.
         target.write_text(json.dumps({**config, "b": {**config["b"], "root": str(a)}}))
         p = start("-c")
-        expect("SSH unavailable")
+        expect("SSH unavailable · b")
         send("!touch forbidden")
         expect("Fix the connection/config")
         time.sleep(.4)
@@ -302,7 +321,7 @@ export default function(pi) {
         target.write_text(json.dumps(config))
         (b/"MEMORY.md").unlink()
         send("/reload")
-        expect("SSH b · loopB")
+        expect_workspace("b")
         send("check rules after reload")
         expect("SYNTHETIC_REPLY_15")
         verify("FRESH_RULE_B", "fresh chat on B", absent=["FRESH_NOTES_B", "NOTES_B_RESUMED"])
@@ -312,7 +331,7 @@ export default function(pi) {
         interrupt("model", "run the interrupt fixture")
         target.unlink()
         send("/reload")
-        expect("SSH unavailable")
+        expect("SSH unavailable · b")
         send("/ws local")
         expect("TEST_LOCAL_SESSION")
         send("!pwd")

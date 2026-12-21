@@ -7,6 +7,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   checkSsh, classifySshFailure, SshCheckError, loadConfig, passwordAuthRequired,
   workspace, request, sshArgs, remoteWorkerCommand,
@@ -425,6 +426,14 @@ test("remote @ path completion with spaces, Unicode and no local fallback", asyn
   assert.equal(await get("@missing"),null);
 });
 const saved = data => ({ type:"custom", customType:"pi-remote-workspace", data });
+const theme = {
+  fg: (token, text) => {
+    const color = { accent: 35, warning: 33, error: 31, dim: 90, text: 37, muted: 36 }[token];
+    assert.ok(color, "unexpected theme token " + token);
+    return "\x1b[" + color + "m" + text + "\x1b[39m";
+  },
+  bold: text => "\x1b[1m" + text + "\x1b[22m",
+};
 function instance(entries = [], sessionDir = join(tmp, "sessions")) {
   const events = {}, commands = {}, tools = {}, notices = [], status = [], active = [], changes = [];
   const selections = [];
@@ -437,7 +446,8 @@ function instance(entries = [], sessionDir = join(tmp, "sessions")) {
   const ctx = {
     cwd: tmp, mode: "tui", isIdle: () => true,
     sessionManager: {getEntries:()=>entries, getSessionDir:()=>sessionDir},
-    ui: { setStatus:(n,v)=>status.push(v), notify:msg=>notices.push(msg), addAutocompleteProvider() {},
+    ui: { theme, setStatus:(n,v)=>{ assert.equal(n,"workspace"); status.push(v); },
+      notify:msg=>notices.push(msg), addAutocompleteProvider() {},
       select:async (prompt,names) => {
         if (prompt.startsWith("Workspace ·")) {
           assert.deepEqual(names,["local","A","B","down"]);
@@ -451,8 +461,13 @@ function instance(entries = [], sessionDir = join(tmp, "sessions")) {
       await setup({appendCustomEntry:(customType,data)=>added.push({type:"custom",customType,data})});
       changes.push(added);
       await withSession?.(ctx);
+      return {cancelled:false};
     },
-    switchSession:async (path,options)=>{ changes.push(path); await options?.withSession?.(ctx); },
+    switchSession:async (path,options)=>{
+      changes.push(path);
+      await options?.withSession?.(ctx);
+      return {cancelled:false};
+    },
   };
   return {events, commands, tools, notices, status, active, changes, selections, ctx,
     start:()=>events.session_start({},ctx), ws:name=>commands.ws.handler(name,ctx)};
@@ -478,6 +493,7 @@ test("local startup registers only /ws, without any config, SSH or tool override
     assert.deepEqual(local.tools, {});
     assert.deepEqual(local.active, []);
     assert.deepEqual(local.notices, []);
+    assert.deepEqual(local.status, []);
     await local.ws("A");
     assert.match(local.notices[0], /workspaces.json/);
     assert.deepEqual(local.changes, []);
@@ -596,13 +612,52 @@ test("restore replaces the system cwd, local context and tools with remote equiv
   assert.ok(s.events.tool_call({toolName:"powershell"}).block);
   assert.equal(s.events.tool_call({toolName:"bash"}), undefined);
   assert.equal(s.events.input().action,"continue");
-  assert.deepEqual(s.status, ["SSH A · dev-a"]);
+  assert.equal(stripTerminalSequences(s.status.at(-1)), "SSH A · dev-a:" + root);
   assert.deepEqual(s.active, [["read","write","edit","bash"]]);
   assert.deepEqual(Object.keys(s.tools).sort(), ["bash","edit","read","write"]);
   const event = { systemPromptOptions:{sections:{},contextFiles:[{path:"local"}]} };
   s.events.before_agent_start(event);
   assert.equal(event.systemPromptOptions.cwd,root);
   assert.deepEqual(event.systemPromptOptions.contextFiles,[{path:join(root,"AGENTS.md"),content:"A_RULE"}]);
+});
+test("the themed workspace name survives narrow footers and failed or cancelled switches", async () => {
+  const s = instance([saved(a)]);
+  await s.start();
+  const ready = theme.bold(theme.fg("accent", "SSH A")) + theme.fg("dim", " · ") +
+    theme.fg("text", a.host) + theme.fg("muted", ":" + a.root);
+  assert.deepEqual(s.status, [theme.fg("warning", "SSH connecting · A"), ready]);
+  for (const width of [12, 20, 32, 48]) {
+    const clipped = truncateToWidth(ready, width, "...");
+    assert.ok(visibleWidth(clipped) <= width);
+    assert.ok(stripTerminalSequences(clipped).startsWith("SSH A"));
+  }
+  await s.ws("down");
+  assert.deepEqual(s.status.slice(-2), [theme.fg("warning", "SSH connecting · down"), ready]);
+  await s.ws("B --resume");  // No saved B sessions. Keep A.
+  assert.equal(s.status.at(-1), ready);
+  assert.deepEqual(s.changes, []);
+  s.ctx.newSession = async () => ({cancelled:true});
+  await s.ws("B --new");
+  assert.equal(s.status.at(-1), ready);
+  s.ctx.newSession = async () => ({cancelled:false});
+  await s.ws("B --new");
+  assert.equal(s.status.at(-1), theme.fg("warning", "SSH connecting · B"), "old footer stays untouched after replacement");
+  const local = instance();
+  await local.ws("down");
+  assert.deepEqual(local.status, [theme.fg("warning", "SSH connecting · down"), undefined]);
+});
+test("unavailable status uses the error color without rendering untrusted session text", async () => {
+  const offline = instance([saved(workspace(projects,"down"))]);
+  await offline.start();
+  assert.equal(offline.status.at(-1), theme.fg("error", "SSH unavailable · down"));
+  const invalid = instance([saved({...a, name:"fake\x1b[2J", host:"untrusted"})]);
+  await invalid.start();
+  assert.deepEqual(invalid.status, [theme.fg("error", "SSH unavailable")]);
+  const rpc = instance([saved(a)]);
+  rpc.ctx.mode = "rpc";
+  await rpc.start();
+  assert.deepEqual(rpc.status, []);
+  assert.ok(rpc.events.user_bash().operations);
 });
 test("a pending SSH probe blocks local execution and simultaneous switch requests", async () => {
   const s = instance([saved(a)]);

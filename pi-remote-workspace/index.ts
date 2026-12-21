@@ -157,6 +157,8 @@ function passwordKey(w: Workspace) {
 async function connectWorkspace(
   w: Workspace, ctx: ExtensionContext, passwords: Map<string, string>,
 ) {
+  if (ctx.mode === "tui")
+    ctx.ui.setStatus("workspace", ctx.ui.theme.fg("warning", "SSH connecting · " + w.name));
   const key = passwordKey(w);
   let password = passwords.get(key);
   let auth = await checkSsh(w);
@@ -184,6 +186,8 @@ async function connectWorkspace(
 }
 
 export default function register(pi: ExtensionAPI) {
+  let activeStatus: string | undefined;
+
   // Pi instantiates the extension again on session replacement and reload.
   pi.on("session_start", async (_, ctx) => {
     const saved = binding(ctx.sessionManager.getEntries());
@@ -223,7 +227,12 @@ export default function register(pi: ExtensionAPI) {
           "Read @path references with read using project-relative paths. Each bash call starts a new shell.";
       });
       if (ctx.mode === "tui") {
-        ctx.ui.setStatus("workspace", "SSH " + w.name + " · " + w.host);
+        const { theme } = ctx.ui;
+        // Pi clips the right edge of the footer. Keep the workspace identity first.
+        const root = w.root.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, "�");
+        activeStatus = theme.bold(theme.fg("accent", "SSH " + w.name)) +
+          theme.fg("dim", " · ") + theme.fg("text", w.host) + theme.fg("muted", ":" + root);
+        ctx.ui.setStatus("workspace", activeStatus);
         ctx.ui.addAutocompleteProvider(current => completion(w, current, password));
         if (warning) ctx.ui.notify(warning, "warning");
       }
@@ -232,7 +241,10 @@ export default function register(pi: ExtensionAPI) {
       reason = "SSH unavailable. Fix the connection/config and /reload, or use /ws local. " + String(error);
       pi.setActiveTools([]);
       if (ctx.mode === "tui") {
-        ctx.ui.setStatus("workspace", "SSH unavailable");
+        // A failed binding may contain arbitrary text from a session file.
+        const suffix = /^[\w.-]{1,64}$/.test(saved.name) ? " · " + saved.name : "";
+        activeStatus = ctx.ui.theme.fg("error", "SSH unavailable" + suffix);
+        ctx.ui.setStatus("workspace", activeStatus);
         ctx.ui.addAutocompleteProvider(current => completion(undefined, current));
       }
       ctx.ui.notify(reason, "error");
@@ -260,6 +272,7 @@ export default function register(pi: ExtensionAPI) {
       if (ctx.mode !== "tui" || switching || !ctx.isIdle()) return ctx.ui.notify("Switch in an idle terminal.", "warning");
       if (!ctx.sessionManager.getSessionDir()) return ctx.ui.notify("/ws requires saved Pi sessions.", "warning");
       switching = true;
+      let restoreStatus = false;
       try {
         const current = binding(ctx.sessionManager.getEntries());
         const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -279,7 +292,10 @@ export default function register(pi: ExtensionAPI) {
         if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
         if (!fresh && !resumeWithPicker && same(dest, current)) return;
         // Preflight before leaving the current session, including when restoring an existing one.
-        if (dest) await connectWorkspace(dest, ctx, passwordCache);
+        if (dest) {
+          restoreStatus = true;
+          await connectWorkspace(dest, ctx, passwordCache);
+        }
         if (resumeWithPicker) {
           const sessions = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
           const matching = [];
@@ -304,11 +320,12 @@ export default function register(pi: ExtensionAPI) {
           if (index < 0) return;
           const session = matching[index];
           if (!ctx.isIdle()) return;
-          await ctx.switchSession(session.path, {
+          const result = await ctx.switchSession(session.path, {
             async withSession(next) {
               next.ui.notify(`已恢复工作区 ${dest?.name ?? "local"} 的会话。`, "info");
             },
           });
+          restoreStatus = result.cancelled;
           return;
         }
         const sessions = fresh ? [] : await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
@@ -318,15 +335,19 @@ export default function register(pi: ExtensionAPI) {
           const entries = parseSessionEntries(await readFile(session.path, "utf8"));
           if (!same(binding(entries), dest)) continue;
           if (!ctx.isIdle()) return;
-          await ctx.switchSession(session.path);
+          const result = await ctx.switchSession(session.path);
+          restoreStatus = result.cancelled;
           return;
         }
         if (!ctx.isIdle()) return;
-        await ctx.newSession({ async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); } });
+        const result = await ctx.newSession({ async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); } });
+        restoreStatus = result.cancelled;
       } catch (error) {
         ctx.ui.notify(String(error), "error");
       } finally {
         switching = false;
+        // A successful replacement owns a new footer. Only touch the old one if we stayed.
+        if (restoreStatus) ctx.ui.setStatus("workspace", activeStatus);
       }
     },
   });
