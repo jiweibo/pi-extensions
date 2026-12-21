@@ -229,10 +229,24 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
     const streaming = op === "shell";
     const chunks: Buffer[] = [];
     let stderr = "", size = 0, failure: Error | undefined, stdinFailure: Error | undefined;
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     const stop = (why: string) => {
-      failure ??= Error(why);
+      if (failure) return;
+      failure = Error(why);
       helper?.cleanup();
-      child.kill("SIGKILL");
+      if (!streaming) {
+        child.kill("SIGKILL");
+        return;
+      }
+      // EOF on this command's channel asks the worker to stop its own group.
+      // Leave SSH alive for the TERM/KILL grace period and the exit status.
+      child.stdin.end();
+      cancelTimer = setTimeout(() => {
+        child.kill("SIGKILL");
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 3000);
     };
     const abort = () => stop("aborted");
     opts.signal?.addEventListener("abort", abort, { once: true });
@@ -251,8 +265,11 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
     });
     child.on("close", code => {
       clearTimeout(timer);
+      clearTimeout(cancelTimer);
       opts.signal?.removeEventListener("abort", abort);
       helper?.cleanup();
+      if (cancelTimer && code !== 130)
+        opts.onData?.(Buffer.from("\n[SSH " + w.host + "] 未确认远端进程组已停止，请检查远端任务。\n"));
       if (failure) return fail(failure);
       if (streaming) return ok({ exitCode: code });
       if (code !== 0) return fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
@@ -260,6 +277,8 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
       try { ok(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
       catch { fail(Error("Invalid remote response. Check ssh login banners or shell startup output.")); }
     });
-    child.stdin.end(payload);
+    // Shell requests reserve stdin after the JSON line for cancellation.
+    if (streaming) child.stdin.write(payload + "\n");
+    else child.stdin.end(payload);
   });
 }
