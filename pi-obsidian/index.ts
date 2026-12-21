@@ -6,7 +6,7 @@ import {
 } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { isAbsolute, join, parse } from "node:path";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import {
   BorderedLoader, parseFrontmatter, parseSkillBlock,
   type ExtensionAPI, type ExtensionCommandContext, type SessionEntry,
@@ -17,7 +17,7 @@ type Turn = { role: "user" | "assistant"; text: string };
 type VaultSettings = { root: string; folder: string };
 const usage = '/obsidian [--summary|--log] [--to "目录"] [标题]';
 const execFileAsync = promisify(execFile);
-const cliSetupMessage = "未找到可用的 Obsidian CLI 或活动 Vault。请安装并启用 Obsidian CLI，保持 Obsidian 运行；同时安装用户级 obsidian-markdown skill，并在 Pi 中执行 /reload。";
+const cliCheck = "请在启动 Pi 的本地终端运行 obsidian vault info=path。";
 
 function options(args: string) {
   let mode: Mode = "answer", explicitAuto = false, to: string | undefined;
@@ -98,37 +98,65 @@ function absoluteDirectory(value: unknown) {
 }
 
 export function parseObsidianCliState(output: string) {
-  for (const line of output.split(/\r?\n/).reverse()) {
+  // Only accept the result line, never JSON embedded in a diagnostic.
+  const line = stripVTControlCharacters(output).trim().split(/\r?\n/).at(-1)!.trim().replace(/^=>\s*/, "");
+  try {
+    let value = JSON.parse(line);
+    if (typeof value === "string") value = JSON.parse(value);
+    if (value && typeof value.path === "string") return value as {
+      path: string; newFileLocation?: unknown; newFileFolderPath?: unknown;
+    };
+  } catch { /* A CLI without eval support can still report the Vault path. */ }
+}
+
+export function cliCandidates(platform = process.platform, override = process.env.OBSIDIAN_CLI) {
+  if (override) return [override];
+  // A long-running tmux server may predate CLI registration on macOS.
+  return platform === "darwin"
+    ? ["obsidian", "/usr/local/bin/obsidian", "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli"]
+    : ["obsidian"];
+}
+
+async function runObsidianCli(args: string[]) {
+  for (const command of cliCandidates()) {
     try {
-      const value = JSON.parse(line.trim());
-      if (value && typeof value.path === "string") return value as {
-        path: string; newFileLocation?: unknown; newFileFolderPath?: unknown;
-      };
-    } catch { /* CLI may include a status line before the JSON result. */ }
+      const { stdout } = await execFileAsync(command, args, {
+        timeout: args[0] === "eval" ? 1800 : 5000, maxBuffer: 64 * 1024, windowsHide: true,
+      });
+      return stdout;
+    } catch (error) {
+      const { code, killed } = error as { code?: string | number; killed?: boolean };
+      if (code === "ENOENT") continue;
+      if (code === "EACCES" || code === "EPERM") throw Error("无权执行本机 Obsidian CLI，请检查可执行文件权限和 OBSIDIAN_CLI。");
+      if (killed) throw Error("本机 Obsidian CLI 响应超时。请打开 Obsidian 并等待笔记库加载完成后重试。");
+      throw Error("本机 Obsidian CLI 调用失败。请确认已启用命令行界面并打开 Vault。" + cliCheck);
+    }
   }
-  return undefined;
+  if (process.env.OBSIDIAN_CLI) throw Error("找不到 OBSIDIAN_CLI 指定的可执行文件。请修正路径并重新启动 Pi。");
+  throw Error("未找到本机 Obsidian CLI。请在 Obsidian 设置 → 通用中启用命令行界面，检查 PATH 并重新启动 Pi。仅 --summary 另需 obsidian-markdown。");
 }
 
-async function runObsidianCli(code: string) {
-  const command = process.env.OBSIDIAN_CLI || "obsidian";
-  const result = await execFileAsync(command, ["eval", `code=${code}`], {
-    timeout: 1800, maxBuffer: 64 * 1024, windowsHide: true,
-  });
-  return result.stdout;
+async function vaultRoot(runCli: typeof runObsidianCli) {
+  // Only the native CLI can select a Vault. Ignore known startup noise, never guess from several paths.
+  const output = stripVTControlCharacters(await runCli(["vault", "info=path"]));
+  const lines = output.split(/\r?\n/).filter(line => line.trim() &&
+    !/^(?:Obsidian CLI$|\d{4}-\d\d-\d\d [\d:]+ Loading updated app package )/.test(line));
+  if (lines.length !== 1 || !isAbsolute(lines[0]))
+    throw Error("Obsidian CLI 未返回唯一的 Vault 路径。请在本机打开目标笔记库。" + cliCheck);
+  const root = absoluteDirectory(lines[0]);
+  if (!root) throw Error("Obsidian CLI 返回的 Vault 路径无效或本机无法访问。请检查目录和访问权限。" + cliCheck);
+  return root;
 }
 
-export async function discoverVault(runCli: (code: string) => Promise<string> = runObsidianCli): Promise<VaultSettings> {
-  const cliCode = 'JSON.stringify({path: app.vault?.adapter?.basePath, ' +
+export async function discoverVault(runCli = runObsidianCli): Promise<VaultSettings> {
+  const root = await vaultRoot(runCli);
+  // eval is optional. Its settings must belong to the same Vault as the native command.
+  const cliCode = 'JSON.stringify({path: app.vault?.adapter?.getBasePath?.() ?? app.vault?.adapter?.basePath, ' +
     'newFileLocation: app.vault?.getConfig?.("newFileLocation"), ' +
     'newFileFolderPath: app.vault?.getConfig?.("newFileFolderPath")})';
-  let state;
-  try {
-    state = parseObsidianCliState(await runCli(cliCode));
-  } catch {
-    throw Error(cliSetupMessage);
-  }
-  const root = absoluteDirectory(state?.path);
-  if (!root) throw Error(cliSetupMessage);
+  const state = parseObsidianCliState(await runCli(["eval", "code=" + cliCode]).catch(() => ""));
+  if (state && absoluteDirectory(state.path) !== root)
+    throw Error("读取设置时 Obsidian Vault 已切换或路径不一致，未保存。请确认目标笔记库后重试。");
   const folder = state?.newFileLocation === "folder" && typeof state.newFileFolderPath === "string"
     ? state.newFileFolderPath : "Pi";
   try { folderParts(folder); }
@@ -137,9 +165,9 @@ export async function discoverVault(runCli: (code: string) => Promise<string> = 
 }
 
 async function destination(name: string, to?: string) {
+  if (to !== undefined) return { root: await vaultRoot(runObsidianCli), parts: folderParts(to), workspace: name };
   const vault = await discoverVault();
-  const parts = to === undefined ? [...folderParts(vault.folder), name] : folderParts(to);
-  return { root: vault.root, parts, workspace: name };
+  return { root: vault.root, parts: [...folderParts(vault.folder), name], workspace: name };
 }
 
 // Compare names locally. Never open existing notes or include Vault metadata in a model request.

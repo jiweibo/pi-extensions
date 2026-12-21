@@ -70,7 +70,15 @@ def run(d, port, args):
         (remote/"MEMORY.md").write_text("PRIVATE_REMOTE_MEMORY")
         (agent/"workspaces.json").write_text(json.dumps({"demo": {"host": "loopA", "root": str(remote)}}))
     obsidian = d/"bin/obsidian"
-    obsidian.write_text("#!/bin/sh\nprintf '{\"path\":\"%s\",\"newFileLocation\":\"folder\",\"newFileFolderPath\":\"Pi\"}\\n' \"$PI_TEST_VAULT\"\n")
+    obsidian.write_text(r"""#!/bin/sh
+case "$*" in
+    "vault info=path") printf '%s\n' "$PI_TEST_VAULT" ;;
+    "eval code="*)
+        if [ -e "$HOME/no-eval" ]; then echo "Error: eval unavailable"; exit 1; fi
+        printf '=> {"path":"%s","newFileLocation":"folder","newFileFolderPath":"Pi"}\n' "$PI_TEST_VAULT" ;;
+    *) exit 2 ;;
+esac
+""")
     obsidian.chmod(0o700)
     (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
         "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions",
@@ -113,6 +121,9 @@ export default function(pi) {
         assert not list(vault.iterdir())
         confirm_default("/obsidian First", "已保存 Pi/local/First.md")
         assert "LOCAL_ANSWER" in (vault/"Pi/local/First.md").read_text()
+        (home/"no-eval").touch()
+        confirm_default("/obsidian --log Local", "已保存 Pi/local/Local.md")
+        assert "LOCAL_QUESTION" in (vault/"Pi/local/Local.md").read_text()
         send("/obsidian --summary", "obsidian-markdown 并执行")
         assert len(SEEN) == 1
         guide = agent/"skills/obsidian-markdown/SKILL.md"
@@ -120,12 +131,13 @@ export default function(pi) {
         guide.write_text(args.skill.read_text() if args.skill else GUIDE)
         send("/reload", "Reloaded keybindings")
         if args.ssh:
-            send("/ws demo", "SSH demo · loopA")
+            send("/ws demo", "SSH demo")
         folder = vault/"Pi"/("demo" if args.ssh else "local")
         send("PROJECT_QUESTION", "REMOTE_ANSWER")
         send("!echo $(printf PRIVATE)_BASH_RESULT", "PRIVATE_BASH_RESULT")
         confirm_default("/obsidian", "已保存 Pi/")
         confirm_default("/obsidian --log Chat", "Chat.md")
+        (home/"no-eval").unlink()
         log = (folder/"Chat.md").read_text()
         assert "PROJECT_QUESTION" in log and "REMOTE_ANSWER" in log and "PRIVATE_" not in log
         if args.ssh:
