@@ -1,5 +1,7 @@
 # Remote Workspace 测试
 
+MacBook 请使用[跨平台集成验收](../tests/README.md)，可以同时验证普通终端、全屏、tmux 和本地日志归档。
+
 ## 本地检查
 
 在 `pi-remote-workspace` 目录中运行。需要 Node.js 22.19+ 或 24+、npm、Python 3 和 Bash。npm 依赖只用于开发和测试。
@@ -76,7 +78,7 @@ python3 tests/loopback.py regular
 python3 tests/loopback.py fullscreen
 ```
 
-脚本在临时 HOME 运行仓库的统一安装脚本，通过 Pi 自带的扩展发现机制加载三个扩展。SSH 使用临时配置和密钥。sshd 与模拟模型仅监听 127.0.0.1，不连接外部服务器，不使用个人模型凭证。
+脚本在临时 HOME 运行仓库的统一安装脚本，通过 Pi 自带的扩展发现机制加载四个扩展。SSH 使用临时配置和密钥。sshd 与模拟模型仅监听 127.0.0.1，不连接外部服务器，不使用个人模型凭证。
 
 | 场景 | 通过条件 |
 | --- | --- |
@@ -93,7 +95,7 @@ python3 tests/loopback.py fullscreen
 | 目标被修改或配置缺失 | 阻止工具和 `!`，修复后 `/reload` 恢复。删除配置后仍可使用 `/ws local` |
 | 进程退出 | 脚本输出 `PASS` 并以状态码 0 退出 |
 
-回环脚本会检查进程组号和 Linux `/proc` 中的进程状态。若子进程已退出、等待系统回收，测试将其视为停止。真实 GPU 验收需在测试机器上记录前台任务的 PID 和显存占用，按 Esc 后用 `!nvidia-smi` 核对该 PID 消失，并确认其他任务仍在运行。
+回环脚本会检查进程组号和 `ps -p PID -o stat=` 返回的进程状态。若子进程已退出、等待系统回收，测试将其视为停止。真实 GPU 验收需在测试机器上记录前台任务的 PID 和显存占用，按 Esc 后用 `!nvidia-smi` 核对该 PID 消失，并确认其他任务仍在运行。
 
 ## 其他扩展回归
 

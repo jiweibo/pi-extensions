@@ -38,7 +38,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if 2 <= i <= len(CALLS) + 1 or i == 16:
-            name, args = ("bash", {"command": "bash interrupt.sh model"}) if i == 16 else CALLS[i-2]
+            name, args = ("bash", {"command": "exec bash interrupt.sh model"}) if i == 16 else CALLS[i-2]
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function",
                      "id": "call_" + str(i), "function": {"name": name, "arguments": json.dumps(args)}}]}
         else:
@@ -90,19 +90,21 @@ SetEnv HOME={d}/remote-home
         srv.wait(timeout=5)
 
 
-def run(d, mode, port):
+def run(d, mode, port, *, spawn=pexpect.spawn, checkpoint=print):
     home, local, a, b = d/"home", d/"local", d/"remote A", d/"remote B"
     agent = home/".pi/agent"
     for folder in [home, local, a, b, d/"remote-home", d/"bin"]:
         folder.mkdir()
     (local/"AGENTS.md").write_text("RULE_LOCAL")
     (a/"AGENTS.md").write_text("RULE_REMOTE_A")
-    (a/"agents.md").write_text("RULE_SHADOWED")
+    if not (a/"agents.md").exists():  # Case-sensitive volumes only.
+        (a/"agents.md").write_text("RULE_SHADOWED")
     (a/"MEMORY.md").write_text("NOTES_A_ORIGINAL")
     (a/".pi/memory").mkdir(parents=True)
     (a/".pi/memory/detail.md").write_text("DETAIL_ON_DEMAND")
     (a/"demo.txt").write_text("on A")
     (b/"agents.md").write_text("RULE_REMOTE_B")
+    rules_b = "AGENTS.md" if (b/"AGENTS.md").exists() else "agents.md"
     (b/"MEMORY.md").write_text("NOTES_B_ORIGINAL")
     (b/"interrupt.sh").write_text("""\
 trap 'echo TERM > "$1.term"; exit 0' TERM
@@ -117,8 +119,9 @@ wait
     ssh.write_text("#!/bin/sh\nexec " + shlex.quote(shutil.which("ssh")) +
                    " -F " + shlex.quote(str(d/"config")) + ' "$@"\n')
     ssh.chmod(0o700)
-    env = dict(HOME=str(home), TERM="xterm-256color", LANG="C.UTF-8", PI_OFFLINE="1",
-               PATH=os.pathsep.join([str(d/"bin"), str(HERE/"node_modules/.bin"), os.environ["PATH"]]),
+    pi_bin = os.environ.get("PI_TEST_BIN", str(HERE/"node_modules/.bin"))
+    env = dict(HOME=str(home), TERM="xterm-256color", LANG="en_US.UTF-8", PI_OFFLINE="1", TMPDIR=str(d),
+               PATH=os.pathsep.join([str(d/"bin"), pi_bin, os.environ["PATH"]]),
                NO_PROXY="127.0.0.1")
     subprocess.run(["sh", "install.sh"], cwd=HERE.parent, env=env, check=True)
     config = {"a": {"host": "loopA", "root": str(a)}, "b": {"host": "loopB", "root": str(b)}}
@@ -140,29 +143,38 @@ export default function(pi) {
 """)
 
     def start(*args):
-        return pexpect.spawn("pi", ["--offline", "--model", "mock/test", "--tui-mode", mode,
+        return spawn("pi", ["--offline", "--model", "mock/test", "--tui-mode", mode,
                                    *args], env=env, cwd=str(local),
                              encoding="utf-8", codec_errors="replace", timeout=18, dimensions=(36, 140))
 
+    def settle(seconds):
+        # Keep draining the small macOS PTY while Pi redraws. TIMEOUT retains
+        # the unmatched bytes for the next assertion, including split frames.
+        p.expect(pexpect.TIMEOUT, timeout=seconds)
+
     def send(text):
         p.send(text)
-        time.sleep(.25)
+        settle(.25)
         p.send("\r")
 
     def expect(text):
         p.expect_exact(text)
+        previous = p.before
         print("OK", text, flush=True)
-        time.sleep(.45)
+        settle(.45)
+        return previous
 
     def expect_workspace(name, narrow=False, timeout=18):
         # Match the styled footer, not a notification or an echoed command.
         sgr = r"(?:\x1b\[[0-9;]*m)+"
         host = config[name]["host"]
         root = config[name]["root"]
-        path = re.escape(":" + root) if not narrow else r":/tmp/[^ \x1b]*" + sgr + r"\.\.\."
+        path = re.escape(":" + root) if not narrow else r":/[^ \x1b]*" + sgr + r"\.\.\."
         p.expect(r"\x1b\[1m\x1b\[38;[0-9;]+mSSH " + name + sgr + " · " + sgr + host + sgr + path, timeout=timeout)
+        if hasattr(p, "visible"):
+            p.visible(f"SSH {name} · {host}")
         print("OK", theme, "SSH", name, host, "24 cols" if narrow else "140 cols", flush=True)
-        time.sleep(.45)
+        settle(.45)
 
     def verify(*included, absent):
         messages = str(SEEN[-1]["messages"])
@@ -179,18 +191,22 @@ export default function(pi) {
         p.send("\x1b")
         # A reparented zombie is dead and cannot hold a GPU context.
         def running(pid):
-            try:
-                return Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0] != "Z"
-            except FileNotFoundError:
+            proc = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                                  capture_output=True, text=True, timeout=2)
+            if proc.returncode == 1 and not proc.stderr and not proc.stdout.strip():
                 return False
+            assert proc.returncode == 0 and proc.stdout.strip(), "cannot determine PID state"
+            return not proc.stdout.strip().startswith("Z")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and (running(leader) or running(child)):
-            time.sleep(.05)
+            settle(.05)
         assert not running(leader) and not running(child), f"{source}: live process after Esc"
         assert (b/f"{source}.term").read_text().strip() == "TERM"
-        time.sleep(.4)
+        settle(.4)
         send(f'!echo AFTER_{source}_$(basename "$PWD")')
-        expect(f"AFTER_{source}_remote B")
+        previous = expect(f"AFTER_{source}_remote B")
+        assert "SSH unavailable" not in previous
+        checkpoint("esc-" + source)
 
     p = start()
     try:
@@ -207,9 +223,9 @@ export default function(pi) {
         p.send("@dem")
         expect("demo.txt")
         p.send("\x1b")
-        time.sleep(.35)
+        settle(.35)
         p.send("\x15")
-        time.sleep(.35)
+        settle(.35)
         send("remember PROJECT_A")
         expect("SYNTHETIC_REPLY_6")
         verify("RULE_REMOTE_A", "NOTES_A_ORIGINAL", "remember PROJECT_A", str(a),
@@ -226,7 +242,7 @@ export default function(pi) {
         expect("WORKER_PWD=" + str(b))
         send("remember PROJECT_B")
         expect("SYNTHETIC_REPLY_7")
-        verify("RULE_REMOTE_B", "agents.md", "NOTES_B_ORIGINAL", "remember PROJECT_B",
+        verify("RULE_REMOTE_B", rules_b, "NOTES_B_ORIGINAL", "remember PROJECT_B",
                absent=["RULE_LOCAL", "remember LOCAL", "RULE_REMOTE_A", "NOTES_A_ORIGINAL",
                        "remember PROJECT_A", "pi-generated.txt"])
         (a/"AGENTS.md").write_text("NEW_RULE_A")
@@ -247,6 +263,7 @@ export default function(pi) {
         verify("remember LOCAL", "RULE_LOCAL", "back home",
                absent=["NEW_RULE_A", "RULE_REMOTE_B", "remember PROJECT_A", "remember PROJECT_B", "NOTES_"])
 
+        checkpoint("workspace")
         send("/ws b")
         expect_workspace("b")
         send("remember again")
@@ -294,6 +311,18 @@ export default function(pi) {
         assert any("remember PROJECT_B" in path.read_text() for path in history)
         assert len(list((agent/"sessions").rglob("*.jsonl"))) == len(history) + 2
 
+        send("/ws a --resume")
+        expect("恢复工作区 · a")
+        p.expect_exact("fresh chat on A")
+        p.expect_exact("remember PROJECT_A")
+        p.send("\r")
+        expect_workspace("a")
+        send('!echo PICKED_$(basename "$PWD")')
+        expect("PICKED_remote A")
+        send("/ws b")
+        expect_workspace("b")
+        checkpoint("sessions")
+
         # Refuse the temporary SSH server, then verify the failed switch kept B.
         (d/"known").rename(d/"disabled")
         send("!touch never-local")
@@ -310,6 +339,8 @@ export default function(pi) {
         expect("AFTER_remote B")
         expect_workspace("b")
 
+        checkpoint("host-key")
+
         # No keystrokes or tools. Point B at a reserved, non-listening
         # loopback port, then restore its destination for the next check.
         original = (d/"config").read_text()
@@ -317,12 +348,17 @@ export default function(pi) {
             offline.bind(("127.0.0.1", 0))
             (d/"config").write_text(f"Host loopB\n Port {offline.getsockname()[1]}\n" + original)
             p.expect(r"\x1b\[38;[0-9;]+mSSH unavailable · b · 网络异常", timeout=27)
+            if hasattr(p, "visible"):
+                p.visible("SSH unavailable · b · 网络异常")
             (d/"config").write_text(original)
         expect_workspace("b", timeout=27)
-        print("OK idle SSH failure and automatic recovery", flush=True)
+        send('!echo RECOVERED_$(basename "$PWD")')
+        expect("RECOVERED_remote B")
+        checkpoint("idle-recovery")
         send("/quit")
         p.expect(pexpect.EOF)
         p.close()
+        assert p.exitstatus == 0
 
         # The same alias must not silently rebind an old session to a new root.
         target.write_text(json.dumps({**config, "b": {**config["b"], "root": str(a)}}))
@@ -330,7 +366,7 @@ export default function(pi) {
         expect("SSH unavailable · b")
         send("!touch forbidden")
         expect("Fix the connection/config")
-        time.sleep(.4)
+        settle(.4)
         assert not any((folder/"forbidden").exists() for folder in (a, b, local))
         target.write_text(json.dumps(config))
         (b/"MEMORY.md").unlink()
@@ -341,7 +377,8 @@ export default function(pi) {
         verify("FRESH_RULE_B", "fresh chat on B", absent=["FRESH_NOTES_B", "NOTES_B_RESUMED"])
         send('!echo RESTORED_$(basename "$PWD")')
         expect("RESTORED_remote B")
-        interrupt("manual", "!bash interrupt.sh manual")
+        checkpoint("reload")
+        interrupt("manual", "!exec bash interrupt.sh manual")
         interrupt("model", "run the interrupt fixture")
         target.unlink()
         send("/reload")
@@ -352,6 +389,8 @@ export default function(pi) {
         expect(str(local))
         send("/quit")
         p.expect(pexpect.EOF)
+        p.close()
+        assert p.exitstatus == 0
         assert len(SEEN) == 16
         print("PASS", mode, "resume, --new, rules, SSH failure, changed config and Esc for ! and bash")
     finally:

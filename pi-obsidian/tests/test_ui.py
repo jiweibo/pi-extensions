@@ -48,12 +48,12 @@ class Mock(http.server.BaseHTTPRequestHandler):
             pass  # The cancelled summary closes the connection.
 
 
-def run(d, port, args):
+def run(d, port, args, *, spawn=pexpect.spawn, checkpoint=print):
     home, local, remote, vault = d/"home", d/"local", d/"remote", d/"My Vault"
     agent = home/".pi/agent"
     for folder in [home, local, remote, vault, d/"remote-home", d/"bin"]:
         folder.mkdir()
-    env = dict(HOME=str(home), TERM="xterm-256color", LANG="C.UTF-8", PI_OFFLINE="1",
+    env = dict(HOME=str(home), TERM="xterm-256color", LANG="en_US.UTF-8", PI_OFFLINE="1", TMPDIR=str(d),
                PI_TEST_VAULT=str(vault),
                PATH=os.pathsep.join([str(d/"bin"), os.environ["PATH"]]), NO_PROXY="127.0.0.1")
     names = [] if args.ssh else ["pi-obsidian"]
@@ -71,6 +71,7 @@ def run(d, port, args):
         (agent/"workspaces.json").write_text(json.dumps({"demo": {"host": "loopA", "root": str(remote)}}))
     obsidian = d/"bin/obsidian"
     obsidian.write_text(r"""#!/bin/sh
+echo "$1" >> "$HOME/cli-calls"
 case "$*" in
     "vault info=path") printf '%s\n' "$PI_TEST_VAULT" ;;
     "eval code="*)
@@ -80,6 +81,7 @@ case "$*" in
 esac
 """)
     obsidian.chmod(0o700)
+    env["OBSIDIAN_CLI"] = str(obsidian)
     (agent/"models.json").write_text(json.dumps({"providers": {"mock": {
         "baseUrl": f"http://127.0.0.1:{port}/v1", "api": "openai-completions",
         "apiKey": "test-only", "models": [{"id": "test"}]}}}))
@@ -88,18 +90,23 @@ export default function(pi) {
   pi.on("session_start", (_, ctx) => ctx.ui.setStatus("observer", "TEST_READY"));
 }
 """)
-    p = pexpect.spawn("pi", ["--offline", "--model", "mock/test", "--tui-mode", args.mode],
+    p = spawn("pi", ["--offline", "--model", "mock/test", "--tui-mode", args.mode],
                       env=env, cwd=str(local), encoding="utf-8", codec_errors="replace",
                       timeout=18, dimensions=(36, 152))
 
+    def settle(seconds):
+        # Keep draining the small macOS PTY while Pi redraws. TIMEOUT retains
+        # the unmatched bytes for the next assertion, including split frames.
+        p.expect(pexpect.TIMEOUT, timeout=seconds)
+
     def send(text, result=None):
         p.send(text)
-        time.sleep(.2)
+        settle(.2)
         p.send("\r")
         if result:
             p.expect_exact(result)
             print("OK", result, flush=True)
-            time.sleep(.35)
+            settle(.35)
 
     def confirm_default(command, saved):
         before = set(vault.rglob("*.md"))
@@ -107,23 +114,24 @@ export default function(pi) {
         assert set(vault.rglob("*.md")) == before
         p.send("\r")
         p.expect_exact(saved)
-        time.sleep(.35)
+        settle(.35)
         assert len(set(vault.rglob("*.md")) - before) == 1
 
     try:
         p.expect_exact("TEST_READY")
-        time.sleep(.4)
+        settle(.4)
         send("/obsidian", "当前分支没有可保存")
         send("LOCAL_QUESTION", "LOCAL_ANSWER")
         send("/obsidian", "未匹配到其他目录")
         p.send("\x1b")
-        time.sleep(.45)
+        settle(.45)
         assert not list(vault.iterdir())
         confirm_default("/obsidian First", "已保存 Pi/local/First.md")
         assert "LOCAL_ANSWER" in (vault/"Pi/local/First.md").read_text()
         (home/"no-eval").touch()
         confirm_default("/obsidian --log Local", "已保存 Pi/local/Local.md")
         assert "LOCAL_QUESTION" in (vault/"Pi/local/Local.md").read_text()
+        checkpoint("local-log")
         send("/obsidian --summary", "obsidian-markdown 并执行")
         assert len(SEEN) == 1
         guide = agent/"skills/obsidian-markdown/SKILL.md"
@@ -136,15 +144,28 @@ export default function(pi) {
         send("PROJECT_QUESTION", "REMOTE_ANSWER")
         send("!echo $(printf PRIVATE)_BASH_RESULT", "PRIVATE_BASH_RESULT")
         confirm_default("/obsidian", "已保存 Pi/")
+        before = set(vault.rglob("*.md"))
+        send("/obsidian --log Cancelled", "未匹配到其他目录")
+        p.send("\x1b")
+        settle(.45)
+        assert set(vault.rglob("*.md")) == before and len(SEEN) == 2
+        (home/"cli-calls").write_text("")
         confirm_default("/obsidian --log Chat", "Chat.md")
+        assert (home/"cli-calls").read_text().splitlines() == ["vault", "eval"]
         (home/"no-eval").unlink()
         log = (folder/"Chat.md").read_text()
         assert "PROJECT_QUESTION" in log and "REMOTE_ANSWER" in log and "PRIVATE_" not in log
         if args.ssh:
             assert "LOCAL_QUESTION" not in log and "LOCAL_ANSWER" not in log
+            assert 'workspace: "demo"' in log
+            assert set(remote.rglob("*.md")) == {remote/"AGENTS.md", remote/"MEMORY.md"}
+            assert not list((d/"remote-home").rglob("*.md"))
+            checkpoint("remote-log")
         assert len(SEEN) == 2
 
+        (home/"cli-calls").write_text("")
         send('/obsidian --to "AI Infra/Notes" Manual', "Manual.md")
+        assert (home/"cli-calls").read_text().splitlines() == ["vault"]
         manual = (vault/"AI Infra/Notes/Manual.md").read_text()
         assert "REMOTE_ANSWER" in manual and ('workspace: "' + folder.name + '"') in manual
         topics = vault/"PrivateSubjects/Serving"
@@ -154,7 +175,7 @@ export default function(pi) {
         send("/obsidian GDN", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
         p.send("\x1b")
-        time.sleep(.45)
+        settle(.45)
         assert set(vault.rglob("*.md")) == before and len(SEEN) == 2
         send("/obsidian --auto GDN", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
@@ -168,7 +189,7 @@ export default function(pi) {
         assert not list(vault.rglob("Experiment.md"))
         p.send("\r")
         p.expect_exact("Experiment.md")
-        time.sleep(.35)
+        settle(.35)
         note = (topics/"Experiment.md").read_text()
         assert "> [!summary] SUMMARY_RESULT" in note and "[[GDN]]" in note
         req = SEEN[2]
@@ -191,15 +212,20 @@ export default function(pi) {
         assert not list(local.rglob("*.md"))
         before = set(vault.rglob("*.md"))
         send("/obsidian --summary Cancel")
-        assert PAUSE.wait(6)
+        deadline = time.monotonic() + 6
+        while not PAUSE.is_set() and time.monotonic() < deadline:
+            settle(.05)
+        assert PAUSE.is_set()
         p.send("\x1b")
-        time.sleep(.45)
+        settle(.45)
         RELEASE.set()
-        time.sleep(.4)
+        settle(.4)
         send("/obsidian --summary Cut", "总结失败或内容不完整")
         assert set(vault.rglob("*.md")) == before and len(SEEN) == 6
         send("/quit")
         p.expect(pexpect.EOF)
+        p.close()
+        assert p.exitstatus == 0
         print("PASS", args.mode, "SSH" if args.ssh else "local", "no context changes, cancellation, truncation")
     except Exception:
         print("Last Pi output", repr(p.before[-1400:]), flush=True)

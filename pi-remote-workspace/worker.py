@@ -76,7 +76,20 @@ def stop_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         time.sleep(0.75)
-        os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except PermissionError:
+            # Darwin can report EPERM when TERM left only an unreaped
+            # leader. After reaping, only probe existence, never signal a
+            # potentially reused PID. Confirm success only on ESRCH.
+            if sys.platform != "darwin":
+                raise
+            proc.wait(timeout=1)
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            raise
     except ProcessLookupError:
         pass
     proc.wait(timeout=1)
@@ -157,9 +170,10 @@ def main(req):
     return True
 
 
-try:
-    # A JSON line for shell requests, or the complete JSON at EOF for file operations.
-    print(json.dumps(main(json.loads(sys.stdin.buffer.readline().decode("utf-8")))))
-except Exception as e:
-    print("SSH workspace:", e, file=sys.stderr)
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        # A JSON line for shell requests, or the complete JSON at EOF for file operations.
+        print(json.dumps(main(json.loads(sys.stdin.buffer.readline().decode("utf-8")))))
+    except Exception as e:
+        print("SSH workspace:", e, file=sys.stderr)
+        sys.exit(1)
