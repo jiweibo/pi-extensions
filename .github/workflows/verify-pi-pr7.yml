@@ -1,0 +1,27 @@
+name: Verify Pi PR 7 on macOS
+on:
+  push:
+    branches: [test/macos-pi-acceptance]
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          command -v tmux || HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
+          tmux -V
+          python3 -B tests/test_acceptance.py
+          python3 -I tests/acceptance.py --setup --report "$RUNNER_TEMP/pi.json"
+      - if: always()
+        run: test ! -f "$RUNNER_TEMP/pi.json" || cat "$RUNNER_TEMP/pi.json"
