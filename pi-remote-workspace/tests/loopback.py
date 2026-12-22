@@ -154,13 +154,13 @@ export default function(pi) {
         print("OK", text, flush=True)
         time.sleep(.45)
 
-    def expect_workspace(name, narrow=False):
+    def expect_workspace(name, narrow=False, timeout=18):
         # Match the styled footer, not a notification or an echoed command.
         sgr = r"(?:\x1b\[[0-9;]*m)+"
         host = config[name]["host"]
         root = config[name]["root"]
         path = re.escape(":" + root) if not narrow else r":/tmp/[^ \x1b]*" + sgr + r"\.\.\."
-        p.expect(r"\x1b\[1m\x1b\[38;[0-9;]+mSSH " + name + sgr + " · " + sgr + host + sgr + path)
+        p.expect(r"\x1b\[1m\x1b\[38;[0-9;]+mSSH " + name + sgr + " · " + sgr + host + sgr + path, timeout=timeout)
         print("OK", theme, "SSH", name, host, "24 cols" if narrow else "140 cols", flush=True)
         time.sleep(.45)
 
@@ -298,6 +298,8 @@ export default function(pi) {
         (d/"known").rename(d/"disabled")
         send("!touch never-local")
         expect("Host key verification failed")
+        p.expect(r"\x1b\[38;[0-9;]+mSSH unavailable · b · 主机密钥验证失败")
+        print("OK live SSH failure in footer", flush=True)
         assert not (local/"never-local").exists() and not (b/"never-local").exists()
         send("/ws a")
         expect("Host key verification failed")
@@ -306,6 +308,18 @@ export default function(pi) {
         (d/"disabled").rename(d/"known")
         send('!echo AFTER_$(basename "$PWD")')
         expect("AFTER_remote B")
+        expect_workspace("b")
+
+        # No keystrokes or tools. Point B at a reserved, non-listening
+        # loopback port, then restore its destination for the next check.
+        original = (d/"config").read_text()
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            (d/"config").write_text(f"Host loopB\n Port {offline.getsockname()[1]}\n" + original)
+            p.expect(r"\x1b\[38;[0-9;]+mSSH unavailable · b · 网络异常", timeout=27)
+            (d/"config").write_text(original)
+        expect_workspace("b", timeout=27)
+        print("OK idle SSH failure and automatic recovery", flush=True)
         send("/quit")
         p.expect(pexpect.EOF)
         p.close()
