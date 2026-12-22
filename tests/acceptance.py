@@ -167,12 +167,13 @@ def execute(root, bootstrap, info):
     if not shutil.which("ssh", path=env["PATH"]):
         blocker = "missing OpenSSH client"
     mux = tmux_blocker(env)
+    # Avoid competing with timing-sensitive subprocess tests during Pi startup.
+    for suite, name in [("remote-workspace", "workspace"), ("obsidian", "obsidian")]:
+        yield from unit(root, env, suite, name)
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(run_case, root, env, python, suite, mode,
                             blocker or (mux if mode == "tmux" else ""))
                 for mode in MODES for suite in STAGES]
-        for suite, name in [("remote-workspace", "workspace"), ("obsidian", "obsidian")]:
-            yield from unit(root, env, suite, name)
         for job in jobs:
             yield job.result()
 

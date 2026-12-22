@@ -147,15 +147,22 @@ export default function(pi) {
                                    *args], env=env, cwd=str(local),
                              encoding="utf-8", codec_errors="replace", timeout=18, dimensions=(36, 140))
 
+    def settle(seconds):
+        # Keep draining the small macOS PTY while Pi redraws. TIMEOUT retains
+        # the unmatched bytes for the next assertion, including split frames.
+        p.expect(pexpect.TIMEOUT, timeout=seconds)
+
     def send(text):
         p.send(text)
-        time.sleep(.25)
+        settle(.25)
         p.send("\r")
 
     def expect(text):
         p.expect_exact(text)
+        previous = p.before
         print("OK", text, flush=True)
-        time.sleep(.45)
+        settle(.45)
+        return previous
 
     def expect_workspace(name, narrow=False, timeout=18):
         # Match the styled footer, not a notification or an echoed command.
@@ -167,7 +174,7 @@ export default function(pi) {
         if hasattr(p, "visible"):
             p.visible(f"SSH {name} · {host}")
         print("OK", theme, "SSH", name, host, "24 cols" if narrow else "140 cols", flush=True)
-        time.sleep(.45)
+        settle(.45)
 
     def verify(*included, absent):
         messages = str(SEEN[-1]["messages"])
@@ -192,13 +199,13 @@ export default function(pi) {
             return not proc.stdout.strip().startswith("Z")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and (running(leader) or running(child)):
-            time.sleep(.05)
+            settle(.05)
         assert not running(leader) and not running(child), f"{source}: live process after Esc"
         assert (b/f"{source}.term").read_text().strip() == "TERM"
-        time.sleep(.4)
+        settle(.4)
         send(f'!echo AFTER_{source}_$(basename "$PWD")')
-        expect(f"AFTER_{source}_remote B")
-        assert "SSH unavailable" not in p.before
+        previous = expect(f"AFTER_{source}_remote B")
+        assert "SSH unavailable" not in previous
         checkpoint("esc-" + source)
 
     p = start()
@@ -216,9 +223,9 @@ export default function(pi) {
         p.send("@dem")
         expect("demo.txt")
         p.send("\x1b")
-        time.sleep(.35)
+        settle(.35)
         p.send("\x15")
-        time.sleep(.35)
+        settle(.35)
         send("remember PROJECT_A")
         expect("SYNTHETIC_REPLY_6")
         verify("RULE_REMOTE_A", "NOTES_A_ORIGINAL", "remember PROJECT_A", str(a),
@@ -359,7 +366,7 @@ export default function(pi) {
         expect("SSH unavailable · b")
         send("!touch forbidden")
         expect("Fix the connection/config")
-        time.sleep(.4)
+        settle(.4)
         assert not any((folder/"forbidden").exists() for folder in (a, b, local))
         target.write_text(json.dumps(config))
         (b/"MEMORY.md").unlink()

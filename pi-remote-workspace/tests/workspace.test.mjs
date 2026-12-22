@@ -359,12 +359,19 @@ test("a timeout still stops a background writer after its shell has exited", asy
 test("an aborted shell with closed output cannot leave a silent process", async () => {
   const controller = new AbortController();
   let output = "";
-  const task = bash.exec("echo $$; exec sleep 15 >/dev/null 2>&1", tmp, {
+  // Keep the PID separate from diagnostics on the combined stdout/stderr channel.
+  const marker = join(root, "silent.pid");
+  const task = bash.exec("echo $$ > silent.pid; echo READY; exec sleep 15 >/dev/null 2>&1", tmp, {
     signal: controller.signal, timeout: 5,
-    onData: b => { output += b; setTimeout(() => controller.abort(), 150); },
+    onData: b => {
+      output += b;
+      if (output.includes("READY\n") && !controller.signal.aborted)
+        setTimeout(() => controller.abort(), 150);
+    },
   });
   await assert.rejects(task, {message:"aborted"});
-  await assertStopped(Number(output.trim()));
+  await assertStopped(Number(readFileSync(marker, "utf8").trim()));
+  assert.doesNotMatch(output, /未确认/);
 });
 
 test("the worker handles channel EOF even if the SSH client stops reading output", async () => {
