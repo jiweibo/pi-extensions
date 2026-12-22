@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
-  checkSsh, classifySshFailure, SshCheckError, loadConfig, passwordAuthRequired,
+  checkSsh, classifySshFailure, SshCheckError, loadConfig, monitorSsh, passwordAuthRequired,
   workspace, request, sshArgs, remoteWorkerCommand,
 } from "../transport.ts";
 import register, { completion, remotePath, remoteTools } from "../index.ts";
@@ -434,8 +434,14 @@ const theme = {
   },
   bold: text => "\x1b[1m" + text + "\x1b[22m",
 };
+const shutdowns = new Set();
+afterEach(() => {
+  for (const events of shutdowns) events.session_shutdown?.({reason: "quit"});
+  shutdowns.clear();
+});
 function instance(entries = [], sessionDir = join(tmp, "sessions")) {
   const events = {}, commands = {}, tools = {}, notices = [], status = [], active = [], changes = [];
+  shutdowns.add(events);
   const selections = [];
   register({
     on: (n,h) => { events[n]=h; },
@@ -646,6 +652,188 @@ test("the themed workspace name survives narrow footers and failed or cancelled 
   await local.ws("down");
   assert.deepEqual(local.status, [theme.fg("warning", "SSH connecting · down"), undefined]);
 });
+test("an active workspace turns red on SSH loss and recovers without replaying commands", async () => {
+  const s = instance([saved(a)]);
+  await s.start();
+  const ready = s.status.at(-1);
+  const exec = command => s.events.user_bash().operations.exec(command, tmp, {onData() {}});
+  const before = requestCount();
+  setSshTestMode("network");
+  assert.equal((await exec("touch no-replay")).exitCode, 255);
+  assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 网络异常"));
+  assert.equal(requestCount() - before, 1);
+  const count = s.status.length;
+  const result = await s.tools.bash.execute("failed", {command:"pwd"});
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /refused/);
+  assert.equal(s.status.length, count, "repeated failures do not redraw the same status");
+  await s.ws("down");
+  assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 网络异常"));
+  setSshTestMode("success");
+  assert.equal((await exec("true")).exitCode, 0);
+  assert.equal(s.status.at(-1), ready);
+  assert.ok(!existsSync(join(root, "no-replay")) && !existsSync(join(tmp, "no-replay")));
+});
+
+test("remote file tools and silent @ completion share live SSH status", async () => {
+  const s = instance([saved(a)]);
+  let provider;
+  s.ctx.ui.addAutocompleteProvider = create => { provider = create({}); };
+  await s.start();
+  const ready = s.status.at(-1);
+  const path = "footer-file";
+  const read = () => s.tools.read.execute("read", {path});
+  writeFileSync(join(root, path), "text");
+  for (const [name, params] of [["read", {path}], ["write", {path, content:"new"}],
+       ["edit", {path, edits:[{oldText:"text",newText:"new"}]}]]) {
+    setSshTestMode("host-key");
+    await assert.rejects(s.tools[name].execute("failed", params));
+    assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 主机密钥验证失败"));
+    setSshTestMode("success");
+    await read();
+    assert.equal(s.status.at(-1), ready);
+  }
+  setSshTestMode("network");
+  const suggest = () => provider.getSuggestions(["@footer"], 0, 7, {signal:new AbortController().signal});
+  assert.equal(await suggest(), null);
+  assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 网络异常"));
+  setSshTestMode("success");
+  assert.ok((await suggest()).items.length);
+  assert.equal(s.status.at(-1), ready);
+  assert.equal(readFileSync(join(root, path), "utf8"), "text");
+});
+
+// Keep a real clock for waiting on the mock SSH process while advancing only
+// the monitor and its deadline with the test clock.
+const sleepReal = delay;
+async function eventually(predicate) {
+  const deadline = Date.now() + 2000;
+  while (!predicate() && Date.now() < deadline) await sleepReal(10);
+  assert.ok(predicate(), "timed out waiting for mock SSH");
+}
+
+test("idle probe is bounded, recovers, and stops on shutdown without touching local or RPC sessions", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const tick = ms => t.mock.timers.tick(ms);
+  const local = instance(), rpc = instance([saved(b)]), s = instance([saved(a)]);
+  rpc.ctx.mode = "rpc";
+  await local.start();
+  await rpc.start();
+  await s.start();
+  const ready = s.status.at(-1);
+  const before = requestCount();
+  setSshTestMode("check-timeout");
+  tick(14999);
+  assert.equal(requestCount(), before);
+  tick(1);
+  await eventually(() => requestCount() === before + 1);
+  assert.match(readFileSync(join(tmp, "ssh-argv"), "utf8"), /-oBatchMode=yes .* -- dev-a true\n$/);
+  await s.ws("A"); // Share the in-flight check.
+  tick(8000);
+  await eventually(() => s.status.at(-1) === theme.fg("error", "SSH unavailable · A · 连接超时"));
+  assert.equal(requestCount(), before + 1);
+  setSshTestMode("success");
+  tick(15000);
+  await eventually(() => s.status.at(-1) === ready);
+  assert.equal(requestCount(), before + 2);
+  setSshTestMode("check-abort");
+  tick(15000);
+  await eventually(() => requestCount() === before + 3);
+  s.events.session_shutdown({reason:"reload"});
+  tick(90000);
+  await sleepReal(50);
+  assert.equal(requestCount(), before + 3);
+  assert.equal(s.status.at(-1), ready);
+  assert.deepEqual(s.notices, []);
+  assert.deepEqual(rpc.status, []);
+  assert.deepEqual(local.status, []);
+});
+
+test("failed authentication suspends background retries and never prompts for a password", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const s = instance([saved(a)]);
+  await s.start();
+  const ready = s.status.at(-1);
+  const before = requestCount();
+  setSshTestMode("password");
+  t.mock.timers.tick(15000);
+  await eventually(() => s.status.at(-1) !== ready);
+  assert.match(stripTerminalSequences(s.status.at(-1)), /SSH unavailable · A · .*认证.*reload/);
+  t.mock.timers.tick(90000);
+  await sleepReal(30);
+  assert.equal(requestCount(), before + 1);
+  assert.deepEqual(s.notices, []);
+  setSshTestMode("success");
+  await s.ws("A");
+  assert.equal(s.status.at(-1), ready);
+  assert.deepEqual(s.changes, []);
+});
+
+test("password-based checks reuse the session credential and clean up askpass", async () => {
+  setSshTestMode("password");
+  const states = [];
+  const monitor = monitorSsh(a, "correct", state => states.push(state));
+  try {
+    await monitor.check();
+    assert.deepEqual(states, ["ready"]);
+    assert.doesNotMatch(readFileSync(join(tmp, "ssh-argv"), "utf8"), /correct/);
+    assert.equal(existsSync(lastMockAskpass()), false);
+  } finally { monitor.stop(); }
+});
+
+test("a preflight failure only affects the footer of its own target", async () => {
+  const s = instance([saved(a)]);
+  await s.start();
+  const ready = s.status.at(-1);
+  setSshTestMode("network");
+  await s.ws("B --new");
+  assert.equal(s.status.at(-1), ready);
+  await s.ws("--new");
+  assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 网络异常"));
+  setSshTestMode("success");
+  await s.ws("A");
+  assert.equal(s.status.at(-1), ready);
+  assert.deepEqual(s.changes, []);
+});
+
+test("ordinary failures, an explicit exit 255 and cancelled requests do not mark SSH offline", async () => {
+  const s = instance([saved(a)]);
+  await s.start();
+  const count = s.status.length;
+  const exec = (command, opts) => s.events.user_bash().operations.exec(command, tmp, {onData() {}, ...opts});
+  await assert.rejects(s.tools.read.execute("missing", {path:"missing-file"}));
+  assert.equal((await exec("exit 17")).exitCode, 17);
+  await assert.rejects(exec("sleep 5", {timeout:.05}), /timeout/);
+  const controller = new AbortController();
+  await assert.rejects(exec("echo ready; sleep 5", {
+    signal:controller.signal, onData() { controller.abort(); },
+  }), /aborted/);
+  const before = requestCount();
+  assert.equal((await exec("echo 'Permission denied' >&2; exit 255")).exitCode, 255);
+  await eventually(() => requestCount() === before + 2);
+  await sleepReal(40);
+  assert.equal(s.status.length, count);
+  assert.deepEqual(s.notices, []);
+});
+
+test("late results cannot replace a newer SSH state or write into another session", async () => {
+  const states = [];
+  const monitor = monitorSsh(a, undefined, state => states.push(state));
+  try {
+    const stale = monitor.observe();
+    monitor.observe()("network");
+    stale("ready");
+    setSshTestMode("check-abort");
+    const check = monitor.check();
+    monitor.observe()("ready");
+    await check;
+    const late = monitor.observe();
+    monitor.stop();
+    late("network");
+    assert.deepEqual(states, ["network", "ready"]);
+  } finally { monitor.stop(); }
+});
+
 test("unavailable status uses the error color without rendering untrusted session text", async () => {
   const offline = instance([saved(workspace(projects,"down"))]);
   await offline.start();

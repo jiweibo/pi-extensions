@@ -40,7 +40,7 @@ export function sshArgs(w: Workspace, batchMode = true) {
 }
 
 // Only the fixed worker is passed as a command. All variable input travels over stdin.
-type CallOptions = { signal?: AbortSignal; timeout?: number; onData?: (b: Buffer) => void; password?: string };
+type CallOptions = { signal?: AbortSignal; timeout?: number; onData?: (b: Buffer) => void; password?: string; monitor?: SshMonitor };
 type Operation = "probe" | "shell" | "ls" | "read" | "write";
 
 export type SshAuthCheck = "ready" | "password";
@@ -86,7 +86,7 @@ export function classifySshFailure(stderr: string, exitCode: number | null = nul
   if (/host key verification failed|remote host identification has changed|offending .* key/i.test(stderr)) return "host-key";
   if (passwordAuthRequired(stderr)) return "auth-password";
   if (/permission denied|authentication failed|too many authentication failures|no supported authentication methods/i.test(stderr)) return "auth-key";
-  if (/could not resolve hostname|connection timed out|connection refused|no route to host|network is unreachable|kex_exchange_identification|connection closed by/i.test(stderr)) return "network";
+  if (/could not resolve hostname|timed out|connection refused|no route to host|network is unreachable|kex_exchange_identification|connection (?:to .* )?(?:closed|reset)|broken pipe|server .* not responding/i.test(stderr)) return "network";
   if (/no matching .* found|protocol error|invalid format/i.test(stderr)) return "protocol";
   if (exitCode !== null) return "remote";
   return "unknown";
@@ -184,6 +184,60 @@ export function checkSsh(w: Workspace, password?: string, options: SshCheckOptio
   });
 }
 
+export type SshHealth = "ready" | SshFailureKind;
+export type SshMonitor = ReturnType<typeof monitorSsh>;
+
+// One SSH process per operation. A quiet workspace has no open channel whose
+// keepalives could tell us the host is gone. Reuse the bounded "true" probe.
+export function monitorSsh(w: Workspace, password: string | undefined, update: (state: SshHealth) => void) {
+  let timer: ReturnType<typeof setTimeout>;
+  let pending: AbortController | undefined;
+  let stopped = false;
+  let sequence = 0, latest = 0;
+  function schedule() {
+    timer = setTimeout(check, 15_000).unref();
+  }
+  function observe() {
+    const id = ++sequence;
+    return (state: SshHealth | "verify") => {
+      // An older operation or probe must not undo a newer result.
+      if (stopped || id <= latest || state === "cancelled") return;
+      if (state === "verify") return void check();
+      latest = id;
+      clearTimeout(timer);
+      pending?.abort();
+      pending = undefined;
+      // Don't repeatedly submit a rejected credential in the background.
+      if (state !== "auth-password" && state !== "auth-key") schedule();
+      update(state);
+    };
+  }
+  async function check() {
+    if (stopped || pending) return;
+    clearTimeout(timer);
+    const report = observe();
+    const controller = new AbortController();
+    pending = controller;
+    let state: SshHealth;
+    try {
+      const auth = await checkSsh(w, password, { signal: controller.signal, timeout: 8 });
+      state = auth === "ready" ? "ready" : "auth-password";
+    } catch (error) {
+      state = error instanceof SshCheckError ? error.kind : "unknown";
+    }
+    if (controller.signal.aborted) return;
+    pending = undefined;
+    report(state);
+  }
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    pending?.abort();
+  }
+  schedule();
+  return { observe, check, stop };
+}
+
 function shellQuote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
@@ -215,6 +269,7 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
     opts.signal?.throwIfAborted();
     const worker = readFileSync(new URL("./worker.py", import.meta.url), "utf8");
     const program = remoteWorkerCommand(worker, w);
+    const report = opts.monitor?.observe();
     const helper = opts.password === undefined ? undefined : askpass(opts.password);
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -223,6 +278,7 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
       });
     } catch (error) {
       helper?.cleanup();
+      report?.("spawn");
       fail(error);
       return;
     }
@@ -251,8 +307,15 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
     const abort = () => stop("aborted");
     opts.signal?.addEventListener("abort", abort, { once: true });
     const limit = opts.timeout ?? (streaming ? 0 : 30);
-    const timer = limit > 0 ? setTimeout(() => stop("timeout:" + limit), Math.min(2147483647, limit * 1000)) : undefined;
-    child.on("error", err => { failure ??= err; helper?.cleanup(); });
+    const timer = limit > 0 ? setTimeout(() => {
+      if (!failure && !streaming) report?.("verify");
+      stop("timeout:" + limit);
+    }, Math.min(2147483647, limit * 1000)) : undefined;
+    child.on("error", err => {
+      if (!failure) report?.("spawn");
+      failure ??= err;
+      helper?.cleanup();
+    });
     child.stdin.on("error", err => { stdinFailure ??= err; });
     child.stdout.on("data", (b: Buffer) => {
       if (streaming) opts.onData?.(b);
@@ -271,6 +334,14 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
       if (cancelTimer && code !== 130)
         opts.onData?.(Buffer.from("\n[SSH " + w.host + "] 未确认远端进程组已停止，请检查远端任务。\n"));
       if (failure) return fail(failure);
+      // A remote command can itself exit 255. Only trust an SSH diagnostic
+      // or a separate check, never retry the user's operation.
+      if (code === 255 || code === null) {
+        const kind = classifySshFailure(stderr, code);
+        report?.(kind === "remote" || kind === "unknown" ? "verify" : kind);
+      } else {
+        report?.("ready");
+      }
       if (streaming) return ok({ exitCode: code });
       if (code !== 0) return fail(Error("SSH " + w.host + " (" + code + "): " + stderr.trim()));
       if (stdinFailure) return fail(stdinFailure);

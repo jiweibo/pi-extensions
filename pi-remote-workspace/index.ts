@@ -9,7 +9,10 @@ import {
   type BashOperations, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Input, renderFakeCursor, type AutocompleteProvider } from "@earendil-works/pi-tui";
-import { checkSsh, loadConfig, request, workspace, type Workspace } from "./transport.ts";
+import {
+  checkSsh, loadConfig, monitorSsh, request, SshCheckError, workspace,
+  type SshHealth, type SshMonitor, type Workspace,
+} from "./transport.ts";
 
 const marker = "pi-remote-workspace";
 const toolNames = ["read", "write", "edit", "bash"];
@@ -23,19 +26,15 @@ export function remotePath(w: Workspace, path: string) {
   return relative || ".";
 }
 
-function optionsWithPassword(password?: string, options: Record<string, unknown> = {}) {
-  return password === undefined ? options : { ...options, password };
-}
-
-export function remoteTools(pi: ExtensionAPI, w: Workspace, password?: string) {
+export function remoteTools(pi: ExtensionAPI, w: Workspace, password?: string, monitor?: SshMonitor) {
   const bash: BashOperations = {
-    exec: (command, _cwd, options) => request(w, "shell", { command }, optionsWithPassword(password, options)),
+    exec: (command, _cwd, options) => request(w, "shell", { command }, { ...options, password, monitor }),
   };
   // The worker performs file checks and creates parents in the same call as the I/O.
   const access = async () => {};
-  const readFile = async (p: string) => Buffer.from(await request(w, "read", { path: remotePath(w, p) }, optionsWithPassword(password)), "base64");
+  const readFile = async (p: string) => Buffer.from(await request(w, "read", { path: remotePath(w, p) }, { password, monitor }), "base64");
   const write = async (p: string, text: string, expected?: string) => {
-    await request(w, "write", { path: remotePath(w, p), text, expected }, optionsWithPassword(password));
+    await request(w, "write", { path: remotePath(w, p), text, expected }, { password, monitor });
   };
   const read = createReadTool(w.root, { operations: {
     access, readFile, detectImageMimeType: async p => {
@@ -63,7 +62,7 @@ export function remoteTools(pi: ExtensionAPI, w: Workspace, password?: string) {
   return bash;
 }
 
-export function completion(w: Workspace | undefined, current: AutocompleteProvider, password?: string): AutocompleteProvider {
+export function completion(w: Workspace | undefined, current: AutocompleteProvider, password?: string, monitor?: SshMonitor): AutocompleteProvider {
   return {
     triggerCharacters: ["@"],
     async getSuggestions(lines, line, col, options) {
@@ -77,7 +76,7 @@ export function completion(w: Workspace | undefined, current: AutocompleteProvid
       try {
         await delay(120, undefined, { signal: options.signal });
         const files: string[] = await request(w, "ls", { path: dir || ".", prefix },
-          optionsWithPassword(password, { signal: options.signal, timeout: 6 }));
+          { password, monitor, signal: options.signal, timeout: 6 });
         const items = files.filter(f => !f.includes('"')).map(f => {
           const path = dir + f;
           const quote = /\s/.test(path);
@@ -155,7 +154,7 @@ function passwordKey(w: Workspace) {
 }
 
 async function connectWorkspace(
-  w: Workspace, ctx: ExtensionContext, passwords: Map<string, string>,
+  w: Workspace, ctx: ExtensionContext, passwords: Map<string, string>, monitor?: SshMonitor,
 ) {
   if (ctx.mode === "tui")
     ctx.ui.setStatus("workspace", ctx.ui.theme.fg("warning", "SSH connecting · " + w.name));
@@ -180,13 +179,21 @@ async function connectWorkspace(
     }
     if (auth !== "ready") throw Error("SSH 密码验证失败，请检查密码或改用 SSH key/ssh-agent。");
   }
-  const probe = await request(w, "probe", {}, optionsWithPassword(password));
+  const probe = await request(w, "probe", {}, { password, monitor });
   return { ...probe, password } as { agents: { name: string; content: string } | null;
     memory: string | null; warning?: string; password?: string };
 }
 
+const failureLabel: Partial<Record<SshHealth, string>> = {
+  network: "网络异常", timeout: "连接超时", "host-key": "主机密钥验证失败",
+  "auth-key": "密钥认证失败，请 /reload", "auth-password": "需要重新认证，请 /reload",
+  protocol: "协议错误", spawn: "无法启动 SSH 客户端",
+};
+
 export default function register(pi: ExtensionAPI) {
   let activeStatus: string | undefined;
+  let monitor: SshMonitor | undefined;
+  let previewing = false;
 
   // Pi instantiates the extension again on session replacement and reload.
   pi.on("session_start", async (_, ctx) => {
@@ -213,7 +220,23 @@ export default function register(pi: ExtensionAPI) {
       const w = workspace(config(), saved.name);
       if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
       const { agents, memory, warning, password } = await connectWorkspace(w, ctx, passwordCache);
-      const operations = remoteTools(pi, w, password);
+      if (ctx.mode === "tui") {
+        const { theme } = ctx.ui;
+        // Pi clips the right edge of the footer. Keep the workspace identity first.
+        const root = w.root.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, "�");
+        const ready = theme.bold(theme.fg("accent", "SSH " + w.name)) +
+          theme.fg("dim", " · ") + theme.fg("text", w.host) + theme.fg("muted", ":" + root);
+        activeStatus = ready;
+        monitor = monitorSsh(w, password, state => {
+          const next = state === "ready" ? ready :
+            ctx.ui.theme.fg("error", "SSH unavailable · " + w.name + " · " + (failureLabel[state] ?? "连接失败"));
+          if (activeStatus === next) return;
+          activeStatus = next;
+          if (!previewing) ctx.ui.setStatus("workspace", next);
+        });
+        pi.on("session_shutdown", monitor.stop);
+      }
+      const operations = remoteTools(pi, w, password, monitor);
       pi.setActiveTools(toolNames);
       pi.on("before_agent_start", event => {
         const prompt = event.systemPromptOptions;
@@ -227,17 +250,13 @@ export default function register(pi: ExtensionAPI) {
           "Read @path references with read using project-relative paths. Each bash call starts a new shell.";
       });
       if (ctx.mode === "tui") {
-        const { theme } = ctx.ui;
-        // Pi clips the right edge of the footer. Keep the workspace identity first.
-        const root = w.root.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, "�");
-        activeStatus = theme.bold(theme.fg("accent", "SSH " + w.name)) +
-          theme.fg("dim", " · ") + theme.fg("text", w.host) + theme.fg("muted", ":" + root);
         ctx.ui.setStatus("workspace", activeStatus);
-        ctx.ui.addAutocompleteProvider(current => completion(w, current, password));
+        ctx.ui.addAutocompleteProvider(current => completion(w, current, password, monitor));
         if (warning) ctx.ui.notify(warning, "warning");
       }
       bash = operations;
     } catch (error) {
+      monitor?.stop();
       reason = "SSH unavailable. Fix the connection/config and /reload, or use /ws local. " + String(error);
       pi.setActiveTools([]);
       if (ctx.mode === "tui") {
@@ -290,11 +309,19 @@ export default function register(pi: ExtensionAPI) {
         if (!name) return;
         const dest = name === "local" ? undefined : workspace(targets, name);
         if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
-        if (!fresh && !resumeWithPicker && same(dest, current)) return;
+        if (!fresh && !resumeWithPicker && same(dest, current)) return monitor?.check();
         // Preflight before leaving the current session, including when restoring an existing one.
         if (dest) {
+          previewing = true;
           restoreStatus = true;
-          await connectWorkspace(dest, ctx, passwordCache);
+          const currentMonitor = same(dest, current) ? monitor : undefined;
+          const report = currentMonitor?.observe();
+          try {
+            await connectWorkspace(dest, ctx, passwordCache, currentMonitor);
+          } catch (error) {
+            if (error instanceof SshCheckError) report?.(error.kind);
+            throw error;
+          }
         }
         if (resumeWithPicker) {
           const sessions = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
@@ -345,6 +372,7 @@ export default function register(pi: ExtensionAPI) {
       } catch (error) {
         ctx.ui.notify(String(error), "error");
       } finally {
+        previewing = false;
         switching = false;
         // A successful replacement owns a new footer. Only touch the old one if we stayed.
         if (restoreStatus) ctx.ui.setStatus("workspace", activeStatus);
