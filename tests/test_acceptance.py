@@ -1,0 +1,52 @@
+"""Harness checks, independent of Pi, OpenSSH and a running tmux server."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import acceptance as suite
+
+
+class Harness(unittest.TestCase):
+    def test_partial_failure_skips_only_remaining_steps(self):
+        stages = suite.STAGES["obsidian"]
+        self.assertEqual(suite.stage_results(stages, "CHECK local-log\n", False),
+                         {"local-log": "PASS", "remote-log": "FAIL", "summary-privacy-exit": "SKIP"})
+
+    def test_missing_or_out_of_order_checkpoint_fails(self):
+        for text in ["", "CHECK remote-log\n", "CHECK local-log\nCHECK local-log\n"]:
+            self.assertIn("FAIL", suite.stage_results(suite.STAGES["obsidian"], text, True).values())
+
+    def test_missing_tmux_never_runs_a_plain_pty(self):
+        with patch("acceptance.subprocess.run") as run:
+            row = suite.run_case(None, {}, "", "remote-workspace", "tmux", "missing tmux")
+            run.assert_not_called()
+            self.assertEqual(row["status"], "SKIP")
+            self.assertEqual(set(row["stages"].values()), {"SKIP"})
+
+    def test_environment_is_allowlisted(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {
+                "SSH_AUTH_SOCK": "synthetic", "OBSIDIAN_CLI": "synthetic",
+                "TMUX": "synthetic", "OPENAI_API_KEY": "synthetic", "NODE_OPTIONS": "synthetic"}):
+            env = suite.environment(Path(d))
+            self.assertEqual(env["HOME"], d)
+            self.assertNotIn("synthetic", env.values())
+
+    def test_truncated_output_or_timeout_does_not_pass(self):
+        output = b"CHECK local-log\nCHECK remote-log\n"
+        for simulated in (subprocess.CompletedProcess([], 0, output, b""),
+                          subprocess.TimeoutExpired([], 240, output=output)):
+            with tempfile.TemporaryDirectory() as d, patch("acceptance.subprocess.run") as run:
+                if isinstance(simulated, Exception):
+                    run.side_effect = simulated
+                else:
+                    run.return_value = simulated
+                row = suite.run_case(Path(d), {}, "python", "obsidian", "pty", "")
+                self.assertEqual(row["status"], "FAIL")
+                self.assertEqual(row["stages"]["summary-privacy-exit"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()

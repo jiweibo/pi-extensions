@@ -9,6 +9,8 @@
 | [pi-remote-workspace](./pi-remote-workspace/) | 通过 SSH 开发，切换工作区或新建会话 | `/ws`、`/ws --new` |
 | [pi-obsidian](./pi-obsidian/) | 保存到本地 Obsidian，默认[推荐目录并确认](./pi-obsidian/README.md#选择保存目录) | `/obsidian`、`/obsidian --summary`、`/obsidian --to 目录` |
 
+[MacBook 一键集成验收与报告说明](./tests/README.md)
+
 ## 从仓库安装
 
 ```bash
