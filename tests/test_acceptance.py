@@ -1,10 +1,12 @@
 """Harness checks, independent of Pi, OpenSSH and a running tmux server."""
 import os
 from pathlib import Path
+import runpy
+import signal
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import acceptance as suite
 
@@ -46,6 +48,31 @@ class Harness(unittest.TestCase):
                 row = suite.run_case(Path(d), {}, "python", "obsidian", "pty", "")
                 self.assertEqual(row["status"], "FAIL")
                 self.assertEqual(row["stages"]["summary-privacy-exit"], "FAIL")
+
+
+class GroupShutdown(unittest.TestCase):
+    def test_darwin_permission_error_requires_proof_of_group_exit(self):
+        stop = runpy.run_path(str(suite.WORKSPACE/"worker.py"))["stop_group"]
+        for probe in (ProcessLookupError(), PermissionError(), None):
+            proc = Mock(pid=12345)
+            with self.subTest(probe=probe), patch("sys.platform", "darwin"), patch("time.sleep"), \
+                    patch("os.killpg", side_effect=[None, PermissionError(), probe]) as kill:
+                if isinstance(probe, ProcessLookupError):
+                    stop(proc)
+                else:
+                    with self.assertRaises(PermissionError):
+                        stop(proc)
+                proc.wait.assert_called_once_with(timeout=1)
+                self.assertEqual(kill.call_args_list, [call(proc.pid, signal.SIGTERM),
+                                 call(proc.pid, signal.SIGKILL), call(proc.pid, 0)])
+
+    def test_linux_permission_error_propagates(self):
+        stop = runpy.run_path(str(suite.WORKSPACE/"worker.py"))["stop_group"]
+        with patch("sys.platform", "linux"), patch("time.sleep"), \
+                patch("os.killpg", side_effect=[None, PermissionError()]) as kill:
+            with self.assertRaises(PermissionError):
+                stop(Mock(pid=12345))
+            self.assertEqual(kill.call_count, 2)
 
 
 if __name__ == "__main__":
