@@ -67,6 +67,17 @@ ssh -o BatchMode=yes dev-server 'if command -v python3 >/dev/null 2>&1; then com
 
 `local` 保留给本地。未配置时可以正常使用本地 Pi。工作区下的虚拟环境按以下路径自动检查：`.venv/bin/python3`、`.venv/bin/python`、`venv/bin/python3`、`venv/bin/python`、`.env/bin/python3` 和 `.env/bin/python`。所有候选都会先验证 Python 主版本为 3。
 
+### 排查工作区配置错误
+
+配置文件名是 **`workspaces.json`**。如果只找到 `workspace.json`，Pi 会提示改名，不会读取它来连接主机。两份文件同时存在时只使用复数文件名。未配置远程工作区时，本地启动不报错。
+
+终端启动或执行 `/ws` 时会检查配置，错误提示中包含实际文件路径。JSON 语法错误会尽可能标出行列，字段错误会一起列出。比如 `6000d-vllm` 使用了相对路径并直接填写端口时，会看到下面两条提示。
+
+- `6000d-vllm.root` 应为远端绝对路径，例如 `/workspace/vllm`。
+- `6000d-vllm.port` 不支持，请在 `~/.ssh/config` 中设置端口。
+
+文件有误时不会切换工作区或尝试连接新主机。保存修正后重新运行 `/ws`。如果恢复远程会话时底栏显示 `SSH unavailable · 工作区名 · 配置错误`，远端工具会保持禁用。修复后执行 `/reload`，也可以直接执行 `/ws local` 返回本地。
+
 ### SSH 密码与认证
 
 进入远程工作区前，扩展会先用 `BatchMode=yes` 检查密钥、SSH agent 和主机连接。如果 SSH 返回需要 `password` 或 `keyboard-interactive`，Pi 会在切换会话前打开密码输入框。输入内容以掩码显示，不会写入 `workspaces.json`、Pi 会话或远端项目，只在当前 Pi 进程内缓存，直到退出或重新加载扩展。密码错误最多重新输入三次。
