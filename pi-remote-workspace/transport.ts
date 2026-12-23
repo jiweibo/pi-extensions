@@ -16,6 +16,45 @@ export class WorkspaceConfigError extends Error {
   }
 }
 
+function jsonLocation(source: string, offset: number) {
+  const lines = source.slice(0, offset).split(/\r\n?|\n/);
+  return "第 " + lines.length + " 行，第 " + (lines.at(-1)!.length + 1) + " 列";
+}
+
+// JSON.parse has already checked the syntax, but only retained the last value.
+// Consume whole strings so braces and escaped quotes in values cannot become keys.
+function rejectDuplicateKeys(source: string, path: string) {
+  const objects: Map<string, number>[] = [];
+  let workspace = "";
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === "{") objects.push(new Map());
+    else if (source[i] === "}") objects.pop();
+    else if (source[i] === '"') {
+      const start = i;
+      for (i++; i < source.length && source[i] !== '"'; i++) {
+        if (source[i] === "\\") i++;
+      }
+      const end = i + 1;
+      while (/\s/.test(source.charAt(i + 1))) i++;
+      if (source[i + 1] !== ":") continue;
+      const key: string = JSON.parse(source.slice(start, end));
+      const keys = objects.at(-1)!;
+      const first = keys.get(key);
+      if (first !== undefined) {
+        const label = safeLabel(key.slice(0, 64));
+        const top = objects.length === 1;
+        const field = objects.length === 2 ? workspace + "." + label : label;
+        const problem = top ? "工作区名「" + label + "」重复" : "字段「" + field + "」重复";
+        const fix = top ? "请合并同名配置或为工作区改名。" : "请核对并只保留一个同名字段。";
+        throw new WorkspaceConfigError(path, "JSON " + jsonLocation(source, start) + "，" + problem +
+          "（首次出现在" + jsonLocation(source, first) + "）。" + fix);
+      }
+      keys.set(key, start);
+      if (objects.length === 1) workspace = safeLabel(key.slice(0, 64));
+    }
+  }
+}
+
 // Never print JSON.parse's message: V8 can include the raw configuration.
 function syntaxProblem(source: string, error: SyntaxError) {
   const position = /at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(error.message);
@@ -39,10 +78,8 @@ function syntaxProblem(source: string, error: SyntaxError) {
   } else if (!position && !error.message.startsWith("Unexpected end")) {
     return "JSON 格式错误，请检查双引号、逗号和括号。";
   }
-  const before = source.slice(0, offset);
-  const lines = before.split(/\r\n?|\n/);
-  const location = "JSON 第 " + lines.length + " 行，第 " + (lines.at(-1)!.length + 1) + " 列";
-  if (/[}\]]/.test(source.charAt(offset)) && before.trimEnd().endsWith(","))
+  const location = "JSON " + jsonLocation(source, offset);
+  if (/[}\]]/.test(source.charAt(offset)) && source.slice(0, offset).trimEnd().endsWith(","))
     return location + "，请删除最后一项后的逗号。";
   if (source.startsWith("//", offset) || source.startsWith("/*", offset))
     return location + "，JSON 不支持注释，请删除注释。";
@@ -77,6 +114,7 @@ export function loadConfig(path: string, optional = false): Config {
   }
   if (!config || typeof config !== "object" || Array.isArray(config))
     throw new WorkspaceConfigError(path, '顶层必须是以工作区名为键的 JSON 对象，例如 {"dev":{"host":"server","root":"/project"}}。');
+  rejectDuplicateKeys(source, path);
   const problems: string[] = [];
   for (const [name, target] of Object.entries(config)) {
     if (name === "local") problems.push("local 是本地工作区的保留名称，请改名。");
