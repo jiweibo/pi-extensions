@@ -16,15 +16,28 @@ python3 -I tests/acceptance.py --report "pi-offline-$(date +%Y%m%d-%H%M%S).json"
 
 ## 持续集成（GitHub Actions）
 
-工作流：[Pi regression](../.github/workflows/acceptance.yml)。从 main 发起的 push、
-以 main 为目标的 PR 中，只要存在非 Markdown/LICENSE 变更即触发（覆盖所有扩展、
-安装脚本、锁文件、测试及工作流）；仅文档变更不消耗 runner。也可在 Actions → Pi regression
-→ Run workflow 选择 `full`（默认）或 `quick`，首次合入 main 后手动入口才可用。
+[Pi regression](../.github/workflows/acceptance.yml) 对目标为 main 的 PR 不做路径过滤。
+这套验收只需将 **Pi acceptance gate** 设为必需检查。它使用 `always()` 直接依赖分类、
+Linux 和 macOS 三个 Job，无需 checkout、安装依赖或读取令牌。
+
+| 触发场景 | Linux quick | macOS ARM64 full | 汇总结论 |
+| --- | --- | --- | --- |
+| 代码、混合变更、空差异 | 必须成功 | Linux 成功后必须成功 | 两端成功才通过 |
+| 纯文档 PR | 跳过 | 跳过 | 分类成功且两端均为 skipped 才通过 |
+| 分类出错、结果缺失或计划外跳过 | 视执行进度而定 | 视执行进度而定 | 拒绝 |
+| 手动 quick | 必须成功 | 跳过 | 仅产生 Pi workflow_dispatch quick summary |
+| 手动 full、main 非文档 push | 必须成功 | 必须成功 | 各自独立汇总，不提供 PR 必需检查 |
+
+分类只在 PR 和合并队列（`merge_group`）拉取完整历史。按事件给出的 base 和 head 做三点比较，
+使用 NUL 分隔的文件名，禁用重命名识别，以便同时检查旧路径和新路径。所有变更路径必须
+以小写 `.md` 结尾或等于根目录的 `LICENSE`，且至少有一个变更，才算纯文档。
+删除代码、把代码改名为文档、修改工作流或锁文件都走双平台。差异计算失败会阻断合并。
+文档 PR 只运行分类和汇总两个短 Ubuntu Job。main push 保留原文档过滤。
 
 | Job | 内容 | 成功条件 |
 | --- | --- | --- |
-| Linux quick（Ubuntu 24.04） | 复用验收器执行两组类型检查、两组单元测试，另运行验收工具自身测试 | JSON 4 PASS、0 FAIL、0 SKIP，工具自测全部通过 |
-| macOS ARM64 full（macos-26） | Linux 成功后才运行；两组类型检查、两组单测，以及普通 PTY/全屏 PTY/真实 tmux 各两套交互测试 | JSON 10 PASS、0 FAIL、0 SKIP |
+| Linux quick（Ubuntu 24.04） | 两组类型检查、两组单元测试、验收器和门禁自测 | JSON 4 PASS、0 FAIL、0 SKIP，全部自测通过 |
+| macOS ARM64 full（macos-26） | 两组类型检查、两组单测，以及普通 PTY/全屏 PTY/真实 tmux 各两套交互测试 | JSON 10 PASS、0 FAIL、0 SKIP |
 
 快速模式不创建 Python venv、不安装 pexpect/AsyncSSH、不检查 tmux 或执行交互场景；
 有意未选中的六组场景不是 SKIP。完整模式保持原有默认语义。JSON 新增
@@ -38,19 +51,39 @@ Actions 以 run ID 和 attempt 区分 artifact，保留 14 天；在失败后亦
 应查看 Job 的结论和终端诊断，不可视为通过。报告中的 commit 是实际 checkout 的 SHA
 （PR 默认是 GitHub 测试合并提交），并记录系统、架构与依赖版本。
 
-成本控制：无定时任务、同一 ref 的新运行取消旧运行、Linux 先过滤问题、仅需要时安装 tmux、
-快速模式可独立手动触发、Linux 15 分钟/macOS 30 分钟 Job 上限、仅上传小型 JSON。
+同一事件、ref 和手动 profile 的新运行会取消旧运行。手动 quick 与 full 互不取消。
+Linux 先行，macOS 按需安装 tmux。Linux 和 macOS 的验收时限分别为 15 分钟和 30 分钟。
 不启用共享依赖缓存，避免污染隔离的 HOME；依赖安装用锁文件和固定版本，runner 使用最小权限，
 第三方 Actions 固定提交，checkout 不持久化认证信息。测试不执行任何真实 SSH 登录或笔记读取。
 
-若未来设置分支保护，请注意 GitHub 路径过滤会让文档 PR 的必需检查保持 Pending，
-而手动 quick 也不等于完整 macOS 认证。本工作流不修改分支保护或自动合并；如需设为
-必需检查，应先改为每个 PR 触发并提供稳定的汇总检查，或制定文档 PR 的独立门禁。
+### 分支保护建议
 
-本地验证：
+1. 先在代码 PR 和纯文档 PR 上核对 Checks，确认两者都有同名的 `Pi acceptance gate`。
+   代码 PR 的两个 JSON 应对应同一测试合并 SHA。用手动 quick 验证其名称独立。
+2. 在 GitHub 的 Settings → Rules → Rulesets（或 Branches 中的经典分支保护）选择 main，
+   要求通过 PR 合并，启用 Require status checks to pass。为这套验收仅选
+   `Pi acceptance gate`，来源选 GitHub Actions，保留仓库其他无关必需检查。
+   若列表为空，先确认近七天有该检查成功记录。建议要求分支与 main 保持最新。
+3. 避免其他工作流复用该名称。对工作流和验收脚本的变更设置必要的代码审阅。
+   合并队列已接入同名检查，启用队列前另做实跑验证。本工作流不配置保护规则或自动合并。
+
+验收器的 SKIP 会以退出码 2 使平台 Job 失败。分类或平台 Job 返回 failure、cancelled，
+以及代码路径中任一 skipped 均无法通过。整次运行被取消时，若汇总仍能执行则显式失败；
+若 GitHub 已终止调度，应在最新提交上重跑 PR 工作流，确认必需检查明确成功。
+提交消息跳过 CI、合并冲突或外部贡献者运行待批准仍可能阻止检查产生。
+
+参考 [GitHub 必需检查故障排查](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+和 [受保护分支](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)。
+
+### 本地验证
+
+门禁测试从 YAML 中提取并执行分类和汇总脚本，请先审阅工作流。使用普通用户、Git、Bash
+及装有 PyYAML 6.0.3 的 Python 环境。仅门禁自测使用 PyYAML。依赖准备好后前两条测试可离线运行。
+测试使用临时 Git 仓库和合成结果，不模拟 GitHub 调度服务。
 
 ```bash
 python3 -B tests/test_acceptance.py
+python3 -I tests/test_ci_gate.py
 python3 -I tests/acceptance.py --profile quick --setup --report pi-quick.json
 python3 -I tests/acceptance.py --profile full --setup --report pi-full.json
 ```
