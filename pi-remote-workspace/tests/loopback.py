@@ -208,9 +208,18 @@ export default function(pi) {
         assert "SSH unavailable" not in previous
         checkpoint("esc-" + source)
 
+    # A broken file must be visible on local startup and on /ws. Re-read the
+    # repaired file on the next switch without making the user restart Pi.
+    target.write_text(json.dumps({**config, "a": {**config["a"], "root": "relative"}}))
     p = start()
     try:
+        expect("a.root 应为远端绝对路径")
         expect("TEST_LOCAL_SESSION")
+        target.write_text('{\n  "a": {"host": "loopA",}\n}')
+        send("/ws a")
+        expect("JSON 第 2 行")
+        expect("请删除最后一项后的逗号")
+        target.write_text(json.dumps(config))
         send("remember LOCAL")
         expect("SYNTHETIC_REPLY_1")
         verify("RULE_LOCAL", absent=["RULE_REMOTE_A", "RULE_REMOTE_B"])
@@ -382,7 +391,7 @@ export default function(pi) {
         interrupt("model", "run the interrupt fixture")
         target.unlink()
         send("/reload")
-        expect("SSH unavailable · b")
+        expect("SSH unavailable · b · 配置错误")
         send("/ws local")
         expect("TEST_LOCAL_SESSION")
         send("!pwd")

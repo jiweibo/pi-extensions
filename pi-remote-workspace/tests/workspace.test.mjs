@@ -75,6 +75,47 @@ test("flat config, reserved local, absolute paths and safe SSH aliases", () => {
   assert.throws(() => workspace(projects,"__proto__"));
   assert.throws(() => workspace(projects,"missing"));
 });
+test("configuration errors identify the file, workspace and wrong fields without printing values", () => {
+  const path = join(tmp, "invalid.json");
+  const check = (value, expected) => {
+    writeFileSync(path, JSON.stringify(value));
+    assert.throws(() => loadConfig(path), error => {
+      assert.ok(error.message.includes(path));
+      for (const pattern of expected) assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message, /not-for-output|\x1b|\u202e/);
+      return true;
+    });
+  };
+  check([], [/顶层.*对象/]);
+  check({local:projects.A}, [/local.*保留/]);
+  check({"bad\u202e\x1b[2J":projects.A}, [/工作区名/]);
+  check({dev:null}, [/dev.*对象/]);
+  check({dev:{}, other:{...projects.A, root:"/a/.."}}, [/dev\.host.*缺少|缺少.*dev\.host/, /dev\.root/, /other\.root.*根目录/]);
+  check({"6000d-vllm":{host:"not-for-output:22", root:"~/not-for-output", python:1, port:22, password:"not-for-output"}},
+    [/6000d-vllm\.host.*SSH/, /6000d-vllm\.root.*绝对路径/, /6000d-vllm\.python.*字符串/, /6000d-vllm\.port/, /6000d-vllm\.password/]);
+  check({dev:{...projects.A, "key\x1b[2J":"not-for-output"}}, [/dev.*不支持/]);
+});
+
+test("JSON diagnostics give one-based locations and never echo parser excerpts", () => {
+  const path = join(tmp, "broken.json");
+  for (const [text, pattern] of [
+    [" \n", /文件为空/],
+    ['{\r\n  "A": {"host":"a",\r\n  }\r\n}', /第 3 行.*第 3 列.*逗号/],
+    ['{\n  "A": {"host":"a"\n    "root":"/x"}\n}', /第 3 行.*第 5 列.*逗号/],
+    ['{\n  "A": not-for-output\n}', /第 2 行.*第 \d+ 列/],
+    ['{\n  // not-for-output\n}', /第 2 行.*第 3 列.*注释/],
+    ['{\n  "A":', /第 2 行.*第 7 列/],
+  ]) {
+    writeFileSync(path, text);
+    assert.throws(() => loadConfig(path), error => {
+      assert.ok(error.message.includes(path));
+      assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message, /not-for-output|Unexpected token/);
+      return true;
+    });
+  }
+});
+
 test("OpenSSH owns connection sharing and checks known hosts in batch mode", () => {
   const args = sshArgs(a);
   assert.deepEqual(args.slice(-2), ["--","dev-a"]);
@@ -513,6 +554,76 @@ test("local startup registers only /ws, without any config, SSH or tool override
     assert.equal(readFileSync(join(tmp,"requests"),"utf8"),before);
   } finally { writeFileSync(file,JSON.stringify(projects)); }
 });
+test("the singular workspace.json is diagnosed without being used as a connection target", async () => {
+  const wrong = join(tmp, "workspace.json");
+  const before = requestCount();
+  rmSync(file);
+  writeFileSync(wrong, JSON.stringify(projects));
+  try {
+    const s = instance();
+    await s.start();
+    assert.equal(s.notices.length, 1);
+    assert.match(s.notices[0], /workspace\.json.*workspaces\.json/);
+    await s.ws("A");
+    assert.ok(s.notices.at(-1).includes(file));
+    assert.deepEqual(s.changes, []);
+    assert.equal(requestCount(), before);
+    writeFileSync(file, JSON.stringify(projects));
+    const fixed = instance();
+    await fixed.start();
+    assert.deepEqual(fixed.notices, []);
+  } finally {
+    rmSync(wrong, {force:true});
+    writeFileSync(file, JSON.stringify(projects));
+  }
+});
+
+test("bad configuration is visible on startup and /ws, stays quiet during completion and blocks remote restore", async () => {
+  const before = requestCount();
+  writeFileSync(file, JSON.stringify({...projects, B:{host:"dev-b",root:"relative"}}));
+  try {
+    const s = instance(), errors = [];
+    s.ctx.ui.notify = (message, kind) => errors.push([message,kind]);
+    await s.start();
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0][1], "error");
+    assert.match(errors[0][0], /B\.root.*绝对路径/);
+    assert.ok(errors[0][0].includes(file));
+    for (const prefix of ["", "A", "A "]) s.commands.ws.getArgumentCompletions(prefix);
+    assert.equal(errors.length, 1);
+    for (const name of ["", "A", "A --new", "A --resume"]) await s.ws(name);
+    assert.equal(errors.length, 5);
+    assert.deepEqual(s.changes, []);
+    const resumed = instance([saved(a)]);
+    await resumed.start();
+    assert.match(resumed.notices[0], /B\.root.*绝对路径/);
+    assert.match(resumed.notices[0], /\/reload/);
+    assert.match(stripTerminalSequences(resumed.status.at(-1)), /配置错误/);
+    assert.deepEqual(resumed.active, [[]]);
+    assert.ok(resumed.events.tool_call({toolName:"write"}).block);
+    assert.equal(resumed.events.user_bash().result.exitCode, 1);
+    assert.equal(requestCount(), before);
+    await resumed.ws("local --new");
+    assert.deepEqual(resumed.changes, [[]]);
+    writeFileSync(file, JSON.stringify(projects));
+    await s.ws("A --new");
+    assert.deepEqual(s.changes, [[saved(a)]]);
+  } finally { writeFileSync(file, JSON.stringify(projects)); }
+});
+
+test("read errors and unknown workspace names include actionable context", async () => {
+  const missing = join(tmp, "missing", "workspaces.json");
+  assert.throws(() => loadConfig(missing), e => e.message.includes(missing) && /找不到文件.*host.*root/.test(e.message));
+  assert.throws(() => loadConfig(tmp), /普通 JSON 文件/);
+  const s = instance();
+  const before = requestCount();
+  await s.ws("missing");
+  assert.ok(s.notices[0].includes(file));
+  assert.match(s.notices[0], /未找到工作区.*missing/);
+  assert.equal(requestCount(), before);
+  assert.deepEqual(s.changes, []);
+});
+
 test("selector creates a marked session after a successful probe, local is unmarked", async () => {
   const local = instance();
   assert.deepEqual(local.commands.ws.getArgumentCompletions("d"),[{value:"down",label:"down"}]);
