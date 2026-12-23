@@ -50,6 +50,76 @@ class Harness(unittest.TestCase):
                 self.assertEqual(row["stages"]["summary-privacy-exit"], "FAIL")
 
 
+class Profiles(unittest.TestCase):
+    def rows(self, profile):
+        return [dict(case=name, status="PASS") for name in suite.expected_cases(profile)]
+
+    def test_expected_cases(self):
+        self.assertEqual(suite.expected_cases("quick"), [
+            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian"])
+        self.assertEqual(suite.expected_cases("full"), suite.expected_cases("quick") + [
+            "pty/remote-workspace", "pty/obsidian", "fullscreen/remote-workspace",
+            "fullscreen/obsidian", "tmux/remote-workspace", "tmux/obsidian"])
+
+    def test_profile_success(self):
+        for profile, count in (("quick", 4), ("full", 10)):
+            self.assertEqual(suite.summarize(self.rows(profile), profile),
+                             ("PASS", {"PASS": count, "FAIL": 0, "SKIP": 0}))
+
+    def test_skip_and_failure_precedence(self):
+        rows = self.rows("full")
+        rows[-1]["status"] = "SKIP"
+        self.assertEqual(suite.summarize(rows, "full")[0], "SKIP")
+        rows[0]["status"] = "FAIL"
+        self.assertEqual(suite.summarize(rows, "full")[0], "FAIL")
+
+    def test_incomplete_duplicate_unexpected_results_fail(self):
+        rows = self.rows("full")
+        for malformed in ([], rows[:-1], rows + [rows[0]], self.rows("quick"),
+                          rows[:-1] + [dict(case="unknown", status="PASS")],
+                          rows[:-1] + [dict(case=rows[-1]["case"], status="UNKNOWN")]):
+            with self.subTest(rows=malformed):
+                self.assertEqual(suite.summarize(malformed, "full")[0], "FAIL")
+
+    def test_preflight_failure_is_preserved(self):
+        rows = [dict(case="preflight", status="FAIL")]
+        self.assertEqual(suite.summarize(rows, "quick"),
+                         ("FAIL", {"PASS": 0, "FAIL": 1, "SKIP": 0}))
+
+    def test_quick_setup_only_installs_locked_node_dependencies(self):
+        with tempfile.TemporaryDirectory() as d, patch("acceptance.subprocess.run") as run:
+            suite.setup(Path(d), {}, "quick")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0],
+                             ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+
+    def test_quick_execution_never_probes_or_runs_interactive_scenarios(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            modules = root/"node_modules"
+            (modules/".bin").mkdir(parents=True)
+            for name in ("pi", "tsc"):
+                (modules/".bin"/name).touch()
+            package = modules/"@earendil-works/pi-coding-agent"
+            package.mkdir(parents=True)
+            (package/"package.json").write_text('{"version":"synthetic"}')
+            with patch("acceptance.setup", return_value="unused"), \
+                 patch("acceptance.subprocess.run") as run, \
+                 patch("acceptance.subprocess.check_output", return_value="v24"), \
+                 patch("acceptance.tmux_blocker") as mux, \
+                 patch("acceptance.run_case") as scenario, \
+                 patch("acceptance.unit", side_effect=lambda _, env, name, test: [
+                     dict(case=kind + "/" + name, status="PASS") for kind in ("types", "unit")]):
+                info = {}
+                run.return_value.stdout = "synthetic-commit"
+                results = list(suite.execute(root, True, info, "quick"))
+                self.assertEqual((root/"install.sh").read_bytes(), (suite.ROOT/"install.sh").read_bytes())
+                self.assertEqual(results, self.rows("quick"))
+                run.assert_called_once()  # Only git rev-parse; no interactive dependency import.
+                mux.assert_not_called()
+                scenario.assert_not_called()
+
+
 class GroupShutdown(unittest.TestCase):
     def test_darwin_permission_error_requires_proof_of_group_exit(self):
         stop = runpy.run_path(str(suite.WORKSPACE/"worker.py"))["stop_group"]
