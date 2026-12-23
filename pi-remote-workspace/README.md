@@ -76,6 +76,10 @@ ssh -o BatchMode=yes dev-server 'if command -v python3 >/dev/null 2>&1; then com
 - `6000d-vllm.root` 应为远端绝对路径，例如 `/workspace/vllm`。
 - `6000d-vllm.port` 不支持，请在 `~/.ssh/config` 中设置端口。
 
+工作区名不能重复。同一工作区内，每个字段只能写一次，`"host"` 和 `"ho\u0073t"` 也算同名。不同工作区可以使用相同的字段和 SSH 别名。
+
+发现重复键时，Pi 会指出两处键名起始双引号的位置，行列从 1 开始。例如，`字段「vllm.host」重复` 时，请核对两处目标，只保留正确的一项。如果同名工作区指向不同项目，请为它们分别命名。
+
 文件有误时不会切换工作区或尝试连接新主机。保存修正后重新运行 `/ws`。如果恢复远程会话时底栏显示 `SSH unavailable · 工作区名 · 配置错误`，远端工具会保持禁用。修复后执行 `/reload`，也可以直接执行 `/ws local` 返回本地。
 
 ### SSH 密码与认证

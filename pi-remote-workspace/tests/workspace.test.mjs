@@ -10,7 +10,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   checkSsh, classifySshFailure, SshCheckError, loadConfig, monitorSsh, passwordAuthRequired,
-  workspace, request, sshArgs, remoteWorkerCommand,
+  workspace, WorkspaceConfigError, request, sshArgs, remoteWorkerCommand,
 } from "../transport.ts";
 import register, { completion, remotePath, remoteTools } from "../index.ts";
 
@@ -114,6 +114,45 @@ test("JSON diagnostics give one-based locations and never echo parser excerpts",
       return true;
     });
   }
+});
+
+// Keep the last target identical to saved(a): a silent overwrite would pass
+// both field validation and the session identity check and reach SSH.
+const duplicateConfigs = [
+  ['{\r\n  "A":{"host":"hidden-first","root":"/old"},\r\n    "A":' + JSON.stringify(projects.A) + '}',
+    /第 3 行，第 5 列.*工作区名「A」重复.*首次.*第 2 行，第 3 列.*改名/],
+  ...['"host"', '"ho\\u0073t"'].map(key => [
+    '{"A":{\n  "host":"hidden-first",\n    ' + key + ' : "dev-a","root":' + JSON.stringify(root) + '}}',
+    /第 3 行，第 5 列.*字段「A\.host」重复.*首次.*第 2 行，第 3 列.*只保留一个/,
+  ]),
+];
+
+test("duplicate JSON keys report both locations after decoding, without printing values", () => {
+  const path = join(tmp, "duplicates.json");
+  for (const [source, pattern] of [
+    ...duplicateConfigs,
+    ['{"A":{},"\\u0041":{}}', /第 1 行，第 9 列.*工作区名「A」重复.*首次.*第 1 行，第 2 列/],
+    ['{"B":{"root":"/old","root":"/new"}}', /B\.root.*重复/],
+    ['{"B":{"python":"same","python":"same"}}', /B\.python.*重复/],
+    ['{"B":{"bad\\u001b\\u202e":1,"bad\\u001b\\u202e":2}}', /B\.bad.*重复/],
+    ['{"A":{"host":"a","host":"b",}}', /删除最后一项后的逗号/],
+  ]) {
+    writeFileSync(path, source);
+    assert.throws(() => loadConfig(path), error => {
+      assert.ok(error instanceof WorkspaceConfigError);
+      assert.ok(error.message.includes(path));
+      assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message.slice(error.message.indexOf(path) + path.length), /hidden-first|dev-a|\/old|\/new|same|\x1b|\u202e/);
+      return true;
+    });
+  }
+});
+
+test("key scopes are independent and JSON-looking string values are opaque", () => {
+  const path = join(tmp, "valid.json");
+  const value = { host: "dev", root: '/a/{"host":"b","host":"c"}/\\', python: 'say "root": }' };
+  writeFileSync(path, JSON.stringify({A:value, B:value}).replace('"host"', '"\\u0068ost"'));
+  assert.deepEqual(loadConfig(path), {A:value, B:value});
 });
 
 test("OpenSSH owns connection sharing and checks known hosts in batch mode", () => {
@@ -579,24 +618,33 @@ test("the singular workspace.json is diagnosed without being used as a connectio
 });
 
 test("bad configuration is visible on startup and /ws, stays quiet during completion and blocks remote restore", async () => {
+  await checkInvalidConfig(JSON.stringify({...projects, B:{host:"dev-b",root:"relative"}}), /B\.root.*绝对路径/);
+});
+
+test("duplicate keys block SSH on startup, switch and restore until corrected", async () => {
+  for (const [source, pattern] of duplicateConfigs) await checkInvalidConfig(source, pattern);
+});
+
+async function checkInvalidConfig(source, pattern) {
   const before = requestCount();
-  writeFileSync(file, JSON.stringify({...projects, B:{host:"dev-b",root:"relative"}}));
+  writeFileSync(file, source);
   try {
     const s = instance(), errors = [];
     s.ctx.ui.notify = (message, kind) => errors.push([message,kind]);
     await s.start();
     assert.equal(errors.length, 1);
     assert.equal(errors[0][1], "error");
-    assert.match(errors[0][0], /B\.root.*绝对路径/);
+    assert.match(errors[0][0], pattern);
     assert.ok(errors[0][0].includes(file));
     for (const prefix of ["", "A", "A "]) s.commands.ws.getArgumentCompletions(prefix);
     assert.equal(errors.length, 1);
     for (const name of ["", "A", "A --new", "A --resume"]) await s.ws(name);
     assert.equal(errors.length, 5);
+    for (const [message] of errors.slice(1)) assert.match(message, pattern);
     assert.deepEqual(s.changes, []);
     const resumed = instance([saved(a)]);
     await resumed.start();
-    assert.match(resumed.notices[0], /B\.root.*绝对路径/);
+    assert.match(resumed.notices[0], pattern);
     assert.match(resumed.notices[0], /\/reload/);
     assert.match(stripTerminalSequences(resumed.status.at(-1)), /配置错误/);
     assert.deepEqual(resumed.active, [[]]);
@@ -605,11 +653,13 @@ test("bad configuration is visible on startup and /ws, stays quiet during comple
     assert.equal(requestCount(), before);
     await resumed.ws("local --new");
     assert.deepEqual(resumed.changes, [[]]);
+    assert.equal(requestCount(), before);
     writeFileSync(file, JSON.stringify(projects));
     await s.ws("A --new");
     assert.deepEqual(s.changes, [[saved(a)]]);
+    assert.ok(requestCount() > before);
   } finally { writeFileSync(file, JSON.stringify(projects)); }
-});
+}
 
 test("read errors and unknown workspace names include actionable context", async () => {
   const missing = join(tmp, "missing", "workspaces.json");
