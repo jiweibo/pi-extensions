@@ -23,6 +23,29 @@ STAGES = {
     "obsidian": ["local-log", "remote-log", "summary-privacy-exit"],
 }
 MODES = ("pty", "fullscreen", "tmux")
+SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"))
+PROFILES = ("quick", "full")
+
+
+def expected_cases(profile):
+    cases = [kind + "/" + suite for suite, _ in SUITES for kind in ("types", "unit")]
+    if profile == "full":
+        cases += [mode + "/" + suite for mode in MODES for suite in STAGES]
+    return cases
+
+
+def summarize(results, profile):
+    """Fail closed for incomplete/duplicate coverage (including empty reports)."""
+    if not any(row["case"] == "preflight" and row["status"] == "FAIL" for row in results):
+        expected = Counter(expected_cases(profile))
+        actual = Counter(row["case"] for row in results)
+        if actual != expected or any(row["status"] not in ("PASS", "FAIL", "SKIP") for row in results):
+            results.append(dict(case="coverage", status="FAIL",
+                                reason="unexpected, duplicate or missing case results"))
+    counts = Counter(r["status"] for r in results)
+    summary = {k: counts[k] for k in ("PASS", "FAIL", "SKIP")}
+    outcome = "FAIL" if counts["FAIL"] else "SKIP" if counts["SKIP"] else "PASS"
+    return outcome, summary
 
 
 def environment(root):
@@ -39,7 +62,7 @@ def environment(root):
                 GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
 
 
-def setup(root, env):
+def setup(root, env, profile="full"):
     """Explicit opt-in to download test dependencies into this run's private directory."""
     for name in ("package.json", "package-lock.json"):
         shutil.copyfile(WORKSPACE/name, root/name)
@@ -52,13 +75,15 @@ def setup(root, env):
     for key in ("NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"):
         if os.getenv(key):
             install_env[key] = os.environ[key]
-    for cmd in (["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-                [sys.executable, "-I", "-m", "venv", str(root/"venv")],
-                [str(python), "-I", "-m", "pip", "install", "--disable-pip-version-check",
-                 "--no-input", "pexpect==4.9.0", "asyncssh==2.25.0"]):
+    commands = [["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]]
+    if profile == "full":
+        commands += [[sys.executable, "-I", "-m", "venv", str(root/"venv")],
+                     [str(python), "-I", "-m", "pip", "install", "--disable-pip-version-check",
+                      "--no-input", "pexpect==4.9.0", "asyncssh==2.25.0"]]
+    for cmd in commands:
         subprocess.run(cmd, env=install_env,
                        cwd=root, timeout=240, check=True, stdout=subprocess.DEVNULL)
-    return str(python)
+    return str(python) if profile == "full" else sys.executable
 
 
 def tmux_blocker(env):
@@ -141,11 +166,13 @@ def unit(root, env, suite, test):
             yield dict(case=label, status="FAIL", reason=type(exc).__name__)
 
 
-def execute(root, bootstrap, info):
+def execute(root, bootstrap, info, profile="full"):
     env = environment(root)
     modules = root/"node_modules"
+    info["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, env=env, capture_output=True,
+                                    text=True).stdout.strip() or "unknown"
     if bootstrap:
-        python = setup(root, env)
+        python = setup(root, env, profile)
     else:
         python = sys.executable
         modules.symlink_to(WORKSPACE/"node_modules", target_is_directory=True)
@@ -156,9 +183,13 @@ def execute(root, bootstrap, info):
     env["PATH"] = env["PI_TEST_BIN"] + ":" + env["PATH"]
     info["node"] = subprocess.check_output(["node", "-v"], env=env, text=True).strip()
     info["pi"] = json.loads((modules/"@earendil-works/pi-coding-agent/package.json").read_text())["version"]
-    info["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, env=env, capture_output=True,
-                                    text=True).stdout.strip() or "unknown"
+    # Both profiles exercise the isolated installer in the workspace unit suite.
     shutil.copyfile(ROOT/"install.sh", root/"install.sh")
+    # Never inspect interactive prerequisites in quick mode.
+    for suite, name in SUITES:
+        yield from unit(root, env, suite, name)
+    if profile == "quick":
+        return
     probe = subprocess.run([python, "-I", "-c", "import pexpect, asyncssh; print(pexpect.__version__, asyncssh.__version__)"],
                            env=env, cwd=root, capture_output=True, text=True)
     blocker = "missing or unusable pexpect/asyncssh" if probe.returncode else ""
@@ -167,9 +198,7 @@ def execute(root, bootstrap, info):
     if not shutil.which("ssh", path=env["PATH"]):
         blocker = "missing OpenSSH client"
     mux = tmux_blocker(env)
-    # Avoid competing with timing-sensitive subprocess tests during Pi startup.
-    for suite, name in [("remote-workspace", "workspace"), ("obsidian", "obsidian")]:
-        yield from unit(root, env, suite, name)
+    # Unit checks above finish before the timing-sensitive interactive cases.
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(run_case, root, env, python, suite, mode,
                             blocker or (mux if mode == "tmux" else ""))
@@ -180,6 +209,8 @@ def execute(root, bootstrap, info):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=PROFILES, default="full",
+                        help="quick: type/unit checks only; full: also six terminal cases (default)")
     parser.add_argument("--setup", action="store_true", help="download dependencies to a disposable directory")
     parser.add_argument("--report", type=Path, help="new JSON file (never overwrite)")
     args = parser.parse_args()
@@ -189,19 +220,18 @@ def main():
         parser.error("Choose a new report path")
     os.umask(0o077)
     info = dict(system=platform.system(), architecture=platform.machine(), python=platform.python_version(),
-                started=datetime.now(timezone.utc).isoformat(), setup=args.setup)
+                started=datetime.now(timezone.utc).isoformat(), setup=args.setup,
+                profile=args.profile, expected_cases=expected_cases(args.profile))
     results = []
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-") as tmp:
         try:
-            for row in execute(Path(tmp).resolve(), args.setup, info):
+            for row in execute(Path(tmp).resolve(), args.setup, info, args.profile):
                 results.append(row)
                 print(row["status"], row["case"], row.get("reason", ""), flush=True)
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
             print("FAIL preflight", exc, file=sys.stderr)
             results.append(dict(case="preflight", status="FAIL", reason=str(exc)))
-    counts = Counter(r["status"] for r in results)
-    summary = {k: counts[k] for k in ("PASS", "FAIL", "SKIP")}
-    outcome = "FAIL" if counts["FAIL"] else "SKIP" if counts["SKIP"] else "PASS"
+    outcome, summary = summarize(results, args.profile)
     print(outcome, summary)
     if args.report:
         with args.report.open("x", encoding="utf-8") as out:
