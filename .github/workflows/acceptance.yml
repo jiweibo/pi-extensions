@@ -111,7 +111,7 @@ jobs:
     name: macOS ARM64 full
     needs: [scope, linux-quick]
     if: ${{ success() && needs.scope.outputs.mode == 'full' && needs.linux-quick.result == 'success' }}
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
