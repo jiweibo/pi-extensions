@@ -1,31 +1,121 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join as pathJoin, posix } from "node:path";
+import { basename, dirname, join as pathJoin, posix } from "node:path";
 
 type Target = { host: string; root: string; python?: string };
 export type Config = Record<string, Target>;
 export type Workspace = Target & { name: string };
 
-export function loadConfig(path: string): Config {
-  const config: Config = JSON.parse(readFileSync(path, "utf8"));
-  if (!config || typeof config !== "object" || Array.isArray(config))
-    throw Error("Expected a map of workspace names in " + path);
-  for (const [name, target] of Object.entries(config)) {
-    if (name === "local" || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(name) ||
-        !target || typeof target.host !== "string" ||
-        !/^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(target.host) ||
-        typeof target.root !== "string" || !target.root.startsWith("/") || /[\x00-\x1f\x7f]/.test(target.root) ||
-        (target.python !== undefined && (typeof target.python !== "string" || !target.python || /[\x00-\x1f\x7f]/.test(target.python))) ||
-        posix.resolve(target.root) === "/" || Object.keys(target).some(k => k !== "host" && k !== "root" && k !== "python"))
-      throw Error("Invalid workspace " + name + " in " + path + ". Use host and absolute root. 'local' is reserved.");
-    target.root = posix.resolve(target.root);
+const workspaceName = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/;
+const safeLabel = (value: string) => value.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, "�");
+
+export class WorkspaceConfigError extends Error {
+  constructor(path: string, detail: string) {
+    super("工作区配置错误 · " + safeLabel(path) + "\n" + detail);
   }
+}
+
+// Never print JSON.parse's message: V8 can include the raw configuration.
+function syntaxProblem(source: string, error: SyntaxError) {
+  const position = /at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(error.message);
+  let offset = position ? Number(position[1]) : source.length;
+  if (!position && error.message.startsWith("Unexpected token")) {
+    // Some V8 versions omit the offset for a bad token. Find the shortest
+    // prefix containing it, without parsing or displaying the quoted excerpt.
+    let lo = 0, hi = source.length;
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      try { JSON.parse(source.slice(0, mid)); }
+      catch (e) {
+        if (e instanceof SyntaxError && e.message.startsWith("Unexpected token")) {
+          hi = mid;
+          continue;
+        }
+      }
+      lo = mid;
+    }
+    offset = hi - 1;
+  } else if (!position && !error.message.startsWith("Unexpected end")) {
+    return "JSON 格式错误，请检查双引号、逗号和括号。";
+  }
+  const before = source.slice(0, offset);
+  const lines = before.split(/\r\n?|\n/);
+  const location = "JSON 第 " + lines.length + " 行，第 " + (lines.at(-1)!.length + 1) + " 列";
+  if (/[}\]]/.test(source.charAt(offset)) && before.trimEnd().endsWith(","))
+    return location + "，请删除最后一项后的逗号。";
+  if (source.startsWith("//", offset) || source.startsWith("/*", offset))
+    return location + "，JSON 不支持注释，请删除注释。";
+  if (offset === source.length) return location + "，JSON 未结束，请补全值、引号或括号。";
+  return location + "，请检查双引号、冒号、逗号和括号。";
+}
+
+export function loadConfig(path: string, optional = false): Config {
+  let source: string;
+  try {
+    if (!statSync(path).isFile()) throw new WorkspaceConfigError(path, "此路径应指向普通 JSON 文件。");
+    source = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error instanceof WorkspaceConfigError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      if (basename(path) === "workspaces.json" && existsSync(pathJoin(dirname(path), "workspace.json")))
+        throw new WorkspaceConfigError(path, "发现 workspace.json，请将文件名改为 workspaces.json。");
+      if (optional) return {};
+      throw new WorkspaceConfigError(path, '找不到文件，请创建配置，例如 {"dev":{"host":"server","root":"/project"}}。');
+    }
+    if (code === "EACCES" || code === "EPERM")
+      throw new WorkspaceConfigError(path, "没有读取权限，请检查文件和父目录的访问权限。");
+    throw new WorkspaceConfigError(path, "无法读取配置文件，请检查路径和权限（" + (code ?? "IO") + "）。");
+  }
+  if (!source.trim()) throw new WorkspaceConfigError(path, "文件为空，请填写工作区配置。");
+  let config: Config;
+  try { config = JSON.parse(source); }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new WorkspaceConfigError(path, syntaxProblem(source, error));
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config))
+    throw new WorkspaceConfigError(path, '顶层必须是以工作区名为键的 JSON 对象，例如 {"dev":{"host":"server","root":"/project"}}。');
+  const problems: string[] = [];
+  for (const [name, target] of Object.entries(config)) {
+    if (name === "local") problems.push("local 是本地工作区的保留名称，请改名。");
+    if (!workspaceName.test(name)) {
+      problems.push("工作区名「" + safeLabel(name.slice(0, 64)) + "」须为 1–64 个英文字母、数字、_、. 或 -，不能以 . 或 - 开头。");
+      continue;
+    }
+    if (!target || typeof target !== "object" || Array.isArray(target)) {
+      problems.push(name + " 必须是包含 host 和 root 的对象。");
+      continue;
+    }
+    if (!Object.hasOwn(target, "host")) problems.push("缺少 " + name + ".host，请填写 SSH 别名或 user@host。");
+    else if (typeof target.host !== "string" ||
+        !/^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(target.host))
+      problems.push(name + ".host 应为 SSH 别名或 user@host，端口请写在 ~/.ssh/config。");
+    if (!Object.hasOwn(target, "root")) problems.push("缺少 " + name + ".root，请填写远端项目绝对路径。");
+    else if (typeof target.root !== "string" || !target.root.startsWith("/") || /[\x00-\x1f\x7f]/.test(target.root))
+      problems.push(name + ".root 应为远端绝对路径，例如 /workspace/vllm。");
+    else {
+      target.root = posix.resolve(target.root);
+      if (target.root === "/") problems.push(name + ".root 不能指向根目录 /，请指定项目子目录。");
+    }
+    if (target.python !== undefined && (typeof target.python !== "string" || !target.python.trim() || /[\x00-\x1f\x7f]/.test(target.python)))
+      problems.push(name + ".python 应为非空字符串，请填写 Python 3 路径或命令名。");
+    for (const key of Object.keys(target)) {
+      if (key === "host" || key === "root" || key === "python") continue;
+      const field = name + "." + safeLabel(key.slice(0, 64));
+      if (key === "port") problems.push(field + " 不支持，请在 ~/.ssh/config 中设置端口。");
+      else if (key === "password") problems.push(field + " 不支持，请删除明文密码，连接时按提示输入。");
+      else problems.push(field + " 不支持，仅允许 host、root 和 python。");
+    }
+  }
+  if (problems.length) throw new WorkspaceConfigError(path, problems.join("\n"));
   return config;
 }
 
-export function workspace(config: Config, name: string): Workspace {
-  if (!Object.hasOwn(config, name)) throw Error("Unknown workspace: " + name);
+export function workspace(config: Config, name: string, path = "workspaces.json"): Workspace {
+  if (!Object.hasOwn(config, name))
+    throw new WorkspaceConfigError(path, "未找到工作区「" + safeLabel(name.slice(0, 64)) + "」，请检查名称或用 /ws 查看已配置的工作区。");
   return { name, ...config[name] };
 }
 

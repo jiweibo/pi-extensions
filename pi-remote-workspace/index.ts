@@ -10,14 +10,15 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Input, renderFakeCursor, type AutocompleteProvider } from "@earendil-works/pi-tui";
 import {
-  checkSsh, loadConfig, monitorSsh, request, SshCheckError, workspace,
+  checkSsh, loadConfig, monitorSsh, request, SshCheckError, workspace, WorkspaceConfigError,
   type SshHealth, type SshMonitor, type Workspace,
 } from "./transport.ts";
 
 const marker = "pi-remote-workspace";
 const toolNames = ["read", "write", "edit", "bash"];
 const MAX_PASSWORD_ATTEMPTS = 3;
-const config = () => loadConfig(join(getAgentDir(), "workspaces.json"));
+const configPath = () => join(getAgentDir(), "workspaces.json");
+const config = () => loadConfig(configPath());
 const passwordCache = new Map<string, string>();
 
 export function remotePath(w: Workspace, path: string) {
@@ -198,7 +199,18 @@ export default function register(pi: ExtensionAPI) {
   // Pi instantiates the extension again on session replacement and reload.
   pi.on("session_start", async (_, ctx) => {
     const saved = binding(ctx.sessionManager.getEntries());
-    if (!saved) return;
+    if (!saved) {
+      // Local Pi needs no configuration. Report an existing broken file once,
+      // never on each keystroke in the command completer.
+      if (ctx.mode === "tui") {
+        try { loadConfig(configPath(), true); }
+        catch (error) {
+          if (!(error instanceof WorkspaceConfigError)) throw error;
+          ctx.ui.notify(error.message + "\n修复后重新执行 /ws 即可。", "error");
+        }
+      }
+      return;
+    }
     // Install guards before the first await. Pi otherwise defaults to local execution.
     let bash: BashOperations | undefined;
     let reason = "Connecting to SSH workspace…";
@@ -217,7 +229,7 @@ export default function register(pi: ExtensionAPI) {
     });
     try {
       // Only a locally configured destination may be contacted, never a host from a session file.
-      const w = workspace(config(), saved.name);
+      const w = workspace(config(), saved.name, configPath());
       if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
       const { agents, memory, warning, password } = await connectWorkspace(w, ctx, passwordCache);
       if (ctx.mode === "tui") {
@@ -257,12 +269,14 @@ export default function register(pi: ExtensionAPI) {
       bash = operations;
     } catch (error) {
       monitor?.stop();
-      reason = "SSH unavailable. Fix the connection/config and /reload, or use /ws local. " + String(error);
+      const configError = error instanceof WorkspaceConfigError;
+      reason = configError ? error.message + "\n远端工具已禁用。修复后执行 /reload，或用 /ws local 返回本地。" :
+        "SSH unavailable. Fix the connection/config and /reload, or use /ws local. " + String(error);
       pi.setActiveTools([]);
       if (ctx.mode === "tui") {
         // A failed binding may contain arbitrary text from a session file.
         const suffix = /^[\w.-]{1,64}$/.test(saved.name) ? " · " + saved.name : "";
-        activeStatus = ctx.ui.theme.fg("error", "SSH unavailable" + suffix);
+        activeStatus = ctx.ui.theme.fg("error", "SSH unavailable" + suffix + (configError && suffix ? " · 配置错误" : ""));
         ctx.ui.setStatus("workspace", activeStatus);
         ctx.ui.addAutocompleteProvider(current => completion(undefined, current));
       }
@@ -307,7 +321,7 @@ export default function register(pi: ExtensionAPI) {
         const name = requested || await ctx.ui.select("Workspace · " + (current?.name ?? "local"),
           ["local", ...Object.keys(targets)]);
         if (!name) return;
-        const dest = name === "local" ? undefined : workspace(targets, name);
+        const dest = name === "local" ? undefined : workspace(targets, name, configPath());
         if (here && !same(dest, current)) throw Error("Workspace changed. Check the target and use /ws NAME --new.");
         if (!fresh && !resumeWithPicker && same(dest, current)) return monitor?.check();
         // Preflight before leaving the current session, including when restoring an existing one.
@@ -370,7 +384,7 @@ export default function register(pi: ExtensionAPI) {
         const result = await ctx.newSession({ async setup(sm) { if (dest) sm.appendCustomEntry(marker, dest); } });
         restoreStatus = result.cancelled;
       } catch (error) {
-        ctx.ui.notify(String(error), "error");
+        ctx.ui.notify(error instanceof WorkspaceConfigError ? error.message + "\n修复后重新执行 /ws 即可。" : String(error), "error");
       } finally {
         previewing = false;
         switching = false;
