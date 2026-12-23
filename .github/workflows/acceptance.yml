@@ -3,9 +3,8 @@ name: Pi regression
 on:
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE'
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
     paths-ignore:
@@ -23,12 +22,60 @@ permissions:
   contents: read
 
 concurrency:
-  group: pi-regression-${{ github.ref }}
+  group: pi-regression-${{ github.event_name }}-${{ github.ref }}-${{ inputs.profile || 'auto' }}
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Select acceptance scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        shell: python3 -I {0}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          import os
+          import subprocess
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          mode = "full"
+          if event in ("pull_request", "merge_group"):
+              base, head = os.environ["BASE"], os.environ["HEAD_SHA"]
+              if not base or not head:
+                  raise SystemExit("Missing comparison SHA")
+              # Compare the whole PR, including both sides of renames. Never split on newlines.
+              changes = subprocess.check_output([
+                  "git", "diff", "--name-only", "-z", "--no-renames",
+                  "--ignore-submodules=none", f"{base}...{head}", "--",
+              ])
+              paths = changes.split(b"\0")[:-1]
+              if paths and all(p == b"LICENSE" or p.endswith(b".md") for p in paths):
+                  mode = "docs"
+          elif event == "workflow_dispatch":
+              mode = os.environ["PROFILE"]
+              if mode not in ("quick", "full"):
+                  raise SystemExit("Unknown profile")
+          elif event != "push":
+              raise SystemExit("Unknown event")
+          print(f"Acceptance scope: {mode}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"mode={mode}", file=out)
+
   linux-quick:
     name: Linux quick
+    needs: scope
+    if: ${{ needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'quick' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -46,6 +93,11 @@ jobs:
       - name: Test acceptance harness
         if: ${{ !cancelled() }}
         run: python3 -B tests/test_acceptance.py
+      - name: Test acceptance workflow
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I -m pip install --disable-pip-version-check --only-binary=:all: --no-deps PyYAML==6.0.3
+          python3 -I tests/test_ci_gate.py
       - name: Archive Linux JSON
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -57,8 +109,8 @@ jobs:
 
   macos-full:
     name: macOS ARM64 full
-    needs: linux-quick
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == 'full' }}
+    needs: [scope, linux-quick]
+    if: ${{ success() && needs.scope.outputs.mode == 'full' && needs.linux-quick.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -87,3 +139,41 @@ jobs:
           path: ${{ runner.temp }}/pi-full.json
           if-no-files-found: error
           retention-days: 14
+
+  gate:
+    # Only PRs and merge queues may publish the required context, even on the same SHA.
+    name: >-
+      ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+          'Pi acceptance gate' || format('Pi {0} {1} summary', github.event_name, inputs.profile || 'full') }}
+    needs: [scope, linux-quick, macos-full]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Evaluate acceptance results
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          MODE: ${{ needs.scope.outputs.mode }}
+          LINUX: ${{ needs.linux-quick.result }}
+          MACOS: ${{ needs.macos-full.result }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          echo "event=$GITHUB_EVENT_NAME profile=$PROFILE scope=$SCOPE mode=$MODE linux=$LINUX macos=$MACOS"
+          [[ "$SCOPE" == success ]] || exit 1
+          case "$GITHUB_EVENT_NAME:$PROFILE:$MODE:$LINUX:$MACOS" in
+            pull_request::docs:skipped:skipped|merge_group::docs:skipped:skipped)
+              echo "Docs only: both platform jobs intentionally skipped" ;;
+            pull_request::full:success:success|merge_group::full:success:success|push::full:success:success|workflow_dispatch:full:full:success:success)
+              echo "Linux quick and macOS ARM64 full passed" ;;
+            workflow_dispatch:quick:quick:success:skipped)
+              echo "Linux diagnostic only, no merge certification" ;;
+            *)
+              echo "::error::Incomplete or inconsistent acceptance results"
+              exit 1 ;;
+          esac
+      - name: Reject cancelled runs
+        if: ${{ cancelled() }}
+        run: exit 1
