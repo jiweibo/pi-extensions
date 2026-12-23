@@ -14,11 +14,55 @@ python3 -I tests/acceptance.py --report "pi-offline-$(date +%Y%m%d-%H%M%S).json"
 
 如需单独检查报告判定逻辑，运行 `python3 -B tests/test_acceptance.py`。报告以独占方式新建，保留以往结果。不要加 `sudo` 或 Python 的 `-O`。
 
+## 持续集成（GitHub Actions）
+
+工作流：[Pi regression](../.github/workflows/acceptance.yml)。从 main 发起的 push、
+以 main 为目标的 PR 中，只要存在非 Markdown/LICENSE 变更即触发（覆盖所有扩展、
+安装脚本、锁文件、测试及工作流）；仅文档变更不消耗 runner。也可在 Actions → Pi regression
+→ Run workflow 选择 `full`（默认）或 `quick`，首次合入 main 后手动入口才可用。
+
+| Job | 内容 | 成功条件 |
+| --- | --- | --- |
+| Linux quick（Ubuntu 24.04） | 复用验收器执行两组类型检查、两组单元测试，另运行验收工具自身测试 | JSON 4 PASS、0 FAIL、0 SKIP，工具自测全部通过 |
+| macOS ARM64 full（macos-26） | Linux 成功后才运行；两组类型检查、两组单测，以及普通 PTY/全屏 PTY/真实 tmux 各两套交互测试 | JSON 10 PASS、0 FAIL、0 SKIP |
+
+快速模式不创建 Python venv、不安装 pexpect/AsyncSSH、不检查 tmux 或执行交互场景；
+有意未选中的六组场景不是 SKIP。完整模式保持原有默认语义。JSON 新增
+`environment.profile` 和 `environment.expected_cases`；缺失/重复/意外的检查组均判 FAIL。
+任一 FAIL 或 SKIP 均返回非零，CI 不使用 continue-on-error，不会把环境不足当作成功。
+如果 Linux 失败、手动选择 quick、或运行被取消，macOS Job 未运行不等于完整验收通过。
+
+每次验收正常结束（含测试失败、依赖缺失和 SKIP）均生成独立 JSON。
+Actions 以 run ID 和 attempt 区分 artifact，保留 14 天；在失败后亦尝试上传，
+缺失 JSON 会使上传步骤失败。runner 崩溃、取消、尚未开始或超时强制终止时可能没有报告，
+应查看 Job 的结论和终端诊断，不可视为通过。报告中的 commit 是实际 checkout 的 SHA
+（PR 默认是 GitHub 测试合并提交），并记录系统、架构与依赖版本。
+
+成本控制：无定时任务、同一 ref 的新运行取消旧运行、Linux 先过滤问题、仅需要时安装 tmux、
+快速模式可独立手动触发、Linux 15 分钟/macOS 30 分钟 Job 上限、仅上传小型 JSON。
+不启用共享依赖缓存，避免污染隔离的 HOME；依赖安装用锁文件和固定版本，runner 使用最小权限，
+第三方 Actions 固定提交，checkout 不持久化认证信息。测试不执行任何真实 SSH 登录或笔记读取。
+
+若未来设置分支保护，请注意 GitHub 路径过滤会让文档 PR 的必需检查保持 Pending，
+而手动 quick 也不等于完整 macOS 认证。本工作流不修改分支保护或自动合并；如需设为
+必需检查，应先改为每个 PR 触发并提供稳定的汇总检查，或制定文档 PR 的独立门禁。
+
+本地验证：
+
+```bash
+python3 -B tests/test_acceptance.py
+python3 -I tests/acceptance.py --profile quick --setup --report pi-quick.json
+python3 -I tests/acceptance.py --profile full --setup --report pi-full.json
+```
+
+已有锁定的 Node 开发依赖时，quick 可省略 `--setup` 离线运行（不要求任何额外 Python 包）。
+退出码与原完整模式一致。请为每次运行使用新的报告文件名。
+
 ## 报告判读
 
 | 总状态 | 退出码 | 判定 |
 | --- | --- | --- |
-| PASS | 0 | 两组类型检查、两组单测和六组终端场景全部通过 |
+| PASS | 0 | 所选 profile 的所有检查通过（quick 4 组，full 10 组） |
 | FAIL | 1 | 断言、执行、超时或准备失败。先查 JSON 里首个失败的阶段，再看终端诊断 |
 | SKIP | 2 | 没有失败，但依赖或环境限制使部分场景无法运行。缺 tmux 或禁止 Unix socket 时，仍跑两种 PTY |
 
