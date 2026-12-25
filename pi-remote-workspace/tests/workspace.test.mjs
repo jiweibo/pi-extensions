@@ -837,7 +837,7 @@ test("an active workspace turns red on SSH loss and recovers without replaying c
   assert.equal(s.events.user_bash().result.exitCode, 1);
   assert.equal(s.events.input().action, "continue");
   assert.equal(requestCount() - before, 1);
-  assert.equal(s.status.length, count, "repeated failures do not redraw the same status");
+  assert.equal(s.status.length, count, "blocked calls do not redraw the same status");
   await s.ws("down");
   assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 网络异常"));
   setSshTestMode("success");
@@ -1012,7 +1012,7 @@ test("late results cannot replace a newer SSH state or write into another sessio
 test("unavailable status uses the error color without rendering untrusted session text", async () => {
   const offline = instance([saved(workspace(projects,"down"))]);
   await offline.start();
-  assert.equal(offline.status.at(-1), theme.fg("error", "SSH unavailable · down · Offline · /ws reconnect"));
+  assert.equal(offline.status.at(-1), theme.fg("error", "SSH unavailable · down · Offline · /ws --reconnect"));
   const invalid = instance([saved({...a, name:"fake\x1b[2J", host:"untrusted"})]);
   await invalid.start();
   assert.deepEqual(invalid.status, [theme.fg("error", "SSH unavailable")]);
@@ -1078,10 +1078,11 @@ test("standalone native install is repeatable, supports explicit overwrite and g
 
 const cli = join(tmp, "mock-docs");
 const skillRouting = {
-  default: "workspace", local: ["docs-*"], remote: ["docs-gpu"],
+  default: "workspace", local: ["docs-*"], remote: ["*-gpu"],
   commands: [
     { skill: "docs-query", file: cli, args: ["search", "{query}"], readOnly: true },
     { skill: "docs-query", file: cli, args: ["save", "{id}"] },
+    { skill: "docs-query", file: cli, args: ["list", "{repo}"], readOnly: true },
   ],
 };
 const skillDir = join(tmp, "skills", "docs-query");
@@ -1090,6 +1091,8 @@ mkdirSync(join(skillDir,"references"), {recursive:true});
 writeFileSync(guide, "Local guide");
 writeFileSync(join(skillDir,"references","api.md"), "Local reference");
 symlinkSync(file, join(skillDir,"references","escape.md"));
+writeFileSync(join(skillDir, ".env"), "synthetic");
+symlinkSync(join(skillDir, ".env"), join(skillDir, "references", "inside.md"));
 writeExe("mock-docs", 'echo "$1" >> "$HOME/local-log"\n' +
   'if [[ "$2" == error ]]; then echo PRIVATE_DIAGNOSTIC >&2; exit 1; fi\n' +
   'printf "%s|%s|%s" "$PWD" "$1" "$2"\n');
@@ -1101,10 +1104,10 @@ function hybrid(t, target = a) {
   s.ctx.skills = ["docs-query","docs-gpu","generic","project"].map(name => ({
     name: "skill:" + name, source:"skill", sourceInfo: {path:guide, scope:name === "project" ? "project" : "user"},
   }));
-  s.prompt = () => {
+  s.prompt = (prompt = "") => {
     const options = { sections: {}, contextFiles:[{path:"local"}],
-      skills:s.ctx.skills.map(c => ({name:c.name.slice(6), description:"test"})) };
-    s.events.before_agent_start({systemPromptOptions:options});
+      skills:s.ctx.skills.map(c => ({name:c.name.slice(6), description:"test", disableModelInvocation:c.manual})) };
+    s.events.before_agent_start({systemPromptOptions:options, messageType:"user", prompt});
     return options;
   };
   s.exec = (args, overrides={}, signal) => s.tools.local_exec.execute("test",
@@ -1113,8 +1116,8 @@ function hybrid(t, target = a) {
 }
 
 test("routing is separate from SSH targets and invalid permissions fail before connecting", async () => {
-  for (const invalid of [null, [], {default:"auto"}, {local:["*"]}, {remote:"gpu"},
-    {local:["a*b"]}, {commands:[null]}, {commands:skillRouting.commands},
+  for (const invalid of [null, [], {default:"auto"}, {local:["**"]}, {remote:"gpu"},
+    {local:["a*b*"]}, {commands:[null]}, {commands:skillRouting.commands},
     ...[{file:"relative"}, {args:["{any}"]}, {readOnly:"true"}, {shell:true}, {skill:"docs-gpu"}]
       .map(change => ({...skillRouting,commands:[{...skillRouting.commands[0], ...change}]}))])
     await checkInvalidConfig(JSON.stringify({...projects, skillRouting:invalid}), /skillRouting/);
@@ -1141,7 +1144,7 @@ test("automatic skill routes, user-only guides and reference containment", async
   const read = (path,skill="docs-query") => s.tools.local_skill_read.execute("test", {skill,path});
   assert.equal((await read()).content[0].text, "Local guide");
   assert.equal((await read("references/api.md")).content[0].text, "Local reference");
-  for (const path of [file,"../SKILL.md","references/escape.md","references/../SKILL.md","scripts/run.sh",".env"])
+  for (const path of [file,"../SKILL.md","references/escape.md","references/inside.md","references/../SKILL.md","scripts/run.sh",".env"])
     await assert.rejects(read(path));
   await assert.rejects(read(undefined,"project"));
   assert.equal(requestCount(), before);
@@ -1151,9 +1154,10 @@ test("local CLI matches argv, checks approval, supports cancellation and never r
   const s = hybrid(t);
   await s.start();
   const before = requestCount();
+  s.prompt();
   const search = ["search","推理 GPU"];
   assert.equal((await s.exec(search)).content[0].text, tmp+"|search|推理 GPU");
-  for (const args of [["search"], ["search","--help"], ["search","$(id)"], ["search","query","--token"],
+  for (const args of [["search"], ["list","-option/repo"], ["list","owner/-option"], ["search","--help"], ["search","$(id)"], ["search","query","--token"],
       ["save","../x"], ["exec","id"], ["search","a\nb"]]) await assert.rejects(s.exec(args), /not allowed/);
   for (const overrides of [{skill:"docs-gpu"}, {command:"bash"}, {command:cli}])
     await assert.rejects(s.exec(search,overrides), /not allowed/);
@@ -1161,6 +1165,7 @@ test("local CLI matches argv, checks approval, supports cancellation and never r
   s.ctx.ui.confirm = async () => false;
   await assert.rejects(s.exec(["save","123"]), /declined/);
   assert.equal(readFileSync(join(tmp,"local-log"),"utf8"), "search\n");
+  assert.match((await s.exec(["list","owner/repo"])).content[0].text, /owner\/repo/);
   s.ctx.ui.confirm = async (_,argv) => JSON.parse(argv).join(" ") === cli + " save 123";
   assert.match((await s.exec(["save","123"])).content[0].text, /save\|123/);
   s.ctx.mode = "rpc";
@@ -1183,8 +1188,8 @@ test("cancelled SSH password restores history and local skills only, then reconn
   for (const toolName of ["read","write","edit","bash","other"]) assert.ok(s.events.tool_call({toolName}).block);
   assert.equal(s.events.user_bash().result.exitCode,1);
   assert.equal(await provider.getSuggestions(["@x"],0,2,{}),null);
-  assert.match((await s.exec(["search","offline"])).content[0].text,/offline/);
   const options = s.prompt();
+  assert.match((await s.exec(["search","offline"])).content[0].text,/offline/);
   assert.deepEqual(options.contextFiles,[]);
   assert.match(options.sections.remote_workspace,/offline/);
   assert.match(options.sections.skills,/docs-query/);
@@ -1211,4 +1216,31 @@ test("offline picker performs no preflight and a changed host cannot enable loca
   await picker.ws("A --resume");
   assert.deepEqual(picker.changes,[path]);
   assert.equal(requestCount(),before);
+});
+
+test("manual skills and their command templates are only enabled for an explicit invocation", async t => {
+  const s = hybrid(t);
+  s.ctx.skills[0].manual = true;
+  await s.start();
+  const run = () => s.exec(["search","manual"]);
+  assert.doesNotMatch(s.prompt().sections.skills, /docs-query|mock-docs/);
+  assert.doesNotMatch(s.tools.local_exec.description, /mock-docs/);
+  await assert.rejects(run(), /not allowed/);
+  await assert.rejects(s.tools.local_skill_read.execute("test",{skill:"docs-query"}), /Unavailable/);
+  s.prompt(`<skill name="docs-query" location="${guide}">\nLocal guide\n</skill>`);
+  assert.match((await run()).content[0].text,/manual/);
+  s.prompt();
+  await assert.rejects(run(), /not allowed/);
+});
+
+test("an invalid project policy does not downgrade to offline mode", async t => {
+  const s = hybrid(t);
+  const path = join(root,"AGENTS.md");
+  const previous = existsSync(path) && readFileSync(path);
+  t.after(() => previous ? writeFileSync(path,previous) : rmSync(path));
+  writeFileSync(path,Buffer.from([255]));
+  await s.start();
+  assert.deepEqual(s.active,[[]]);
+  assert.equal(s.events.input().action,"handled");
+  assert.equal(s.tools.local_exec,undefined);
 });

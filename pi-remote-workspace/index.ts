@@ -170,7 +170,7 @@ async function connectWorkspace(
       if (password === undefined) {
         ctx.ui.notify("检测到 SSH 需要密码，请输入。", "info");
         password = await passwordInput(ctx, w.host);
-        if (password === undefined) throw Error("SSH 需要密码，已取消连接。");
+        if (password === undefined) throw new SshCheckError("cancelled", w.host, null, "", "SSH 需要密码，已取消连接。");
       }
       auth = await checkSsh(w, password);
       if (auth === "ready") {
@@ -181,7 +181,7 @@ async function connectWorkspace(
       password = undefined;
       if (attempt < MAX_PASSWORD_ATTEMPTS - 1) ctx.ui.notify("SSH 密码错误，请重新输入。", "warning");
     }
-    if (auth !== "ready") throw Error("SSH 密码验证失败，请检查密码或改用 SSH key/ssh-agent。");
+    if (auth !== "ready") throw new SshCheckError("auth-password", w.host, null, "", "SSH 密码验证失败，请检查密码或改用 SSH key/ssh-agent。");
   }
   const probe = await request(w, "probe", {}, { password, monitor });
   return { ...probe, password } as { agents: { name: string; content: string } | null;
@@ -190,7 +190,7 @@ async function connectWorkspace(
 
 const failureLabel: Partial<Record<SshHealth, string>> = {
   network: "网络异常", timeout: "连接超时", "host-key": "主机密钥验证失败",
-  "auth-key": "密钥认证失败，请 /ws reconnect", "auth-password": "需要重新认证，请 /ws reconnect",
+  "auth-key": "密钥认证失败，请 /ws --reconnect", "auth-password": "需要重新认证，请 /ws --reconnect",
   protocol: "协议错误", spawn: "无法启动 SSH 客户端",
 };
 
@@ -216,31 +216,39 @@ export default function register(pi: ExtensionAPI) {
     }
     // Install guards before the first await. Pi otherwise defaults to local execution.
     let bash: BashOperations | undefined;
-    let permitted: string[] | undefined;
-    let online: boolean | undefined;
+    // Pending/invalid bindings have no loadout. An empty loadout still permits chat.
+    let active: string[] | undefined;
+    const online = () => active?.includes("bash") ?? false;
     let reason = "Connecting to SSH workspace…";
     pi.on("tool_call", event => {
-      if (permitted?.includes(event.toolName)) return;
-      if (!online) return { block: true, reason };
-      if (!toolNames.includes(event.toolName))
-        return { block: true, reason: "Tool is not mapped to the remote workspace" };
+      if (!active?.includes(event.toolName))
+        return { block: true, reason: online() ? "Tool is not mapped to the remote workspace" : reason };
     });
-    pi.on("user_bash", () => online && bash ? { operations: bash } : {
+    pi.on("user_bash", () => online() && bash ? { operations: bash } : {
       result: { output: reason, exitCode: 1, cancelled: false, truncated: false },
     });
     pi.on("input", () => {
-      if (permitted) return { action: "continue" };
+      if (active) return { action: "continue" };
       ctx.ui.notify(reason, "error");
       return { action: "handled" };
     });
 
     let w: Workspace;
     let routing;
+    let connection: Awaited<ReturnType<typeof connectWorkspace>> | undefined;
     try {
       const settings = loadSettings(configPath());
       w = workspace(settings.targets, saved.name, configPath());
       if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
       routing = settings.routing;
+      try {
+        connection = await connectWorkspace(w, ctx, passwordCache);
+      } catch (error) {
+        // SSH failure is recoverable. An invalid worker response or unreadable
+        // project policy must still stop the restore.
+        if (!(error instanceof SshCheckError)) throw error;
+        ctx.ui.notify(String(error) + "\n离线模式，仍可对话。使用 /ws --reconnect 重连。", "warning");
+      }
     } catch (error) {
       // Configuration errors and stale session bindings must not unlock either host.
       const configError = error instanceof WorkspaceConfigError;
@@ -257,21 +265,14 @@ export default function register(pi: ExtensionAPI) {
       return;
     }
 
-    let connection: Awaited<ReturnType<typeof connectWorkspace>> | undefined;
-    try {
-      connection = await connectWorkspace(w, ctx, passwordCache);
-    } catch (error) {
-      ctx.ui.notify(String(error) + "\n离线模式，仍可对话。使用 /ws reconnect 重连。", "warning");
-    }
     const tools = localTools(pi, routing);
-    permitted = tools.names;
     const { agents, memory, warning, password } = connection ?? {};
-    reason = "SSH offline · " + w.name + " · /ws reconnect";
+    reason = "SSH offline · " + w.name + " · /ws --reconnect";
     const update = (state: SshHealth) => {
       const ready = state === "ready";
-      if (online !== ready) {
-        online = ready;
-        pi.setActiveTools(ready ? [...toolNames, ...tools.names] : tools.names);
+      if (!active || online() !== ready) {
+        active = ready ? [...toolNames, ...tools.names] : tools.names;
+        pi.setActiveTools(active);
       }
       if (ctx.mode !== "tui") return;
       const { theme } = ctx.ui;
@@ -279,7 +280,7 @@ export default function register(pi: ExtensionAPI) {
       const next = ready ? theme.bold(theme.fg("accent", "SSH " + w.name)) +
         theme.fg("dim", " · ") + theme.fg("text", w.host) + theme.fg("muted", ":" + root) +
         (tools.names.length ? theme.fg("accent", " · Hybrid") : "") :
-        theme.fg("error", "SSH unavailable · " + w.name + " · " + (failureLabel[state] ?? "Offline · /ws reconnect"));
+        theme.fg("error", "SSH unavailable · " + w.name + " · " + (failureLabel[state] ?? "Offline · /ws --reconnect"));
       if (activeStatus === next) return;
       activeStatus = next;
       if (!previewing) ctx.ui.setStatus("workspace", next);
@@ -295,27 +296,28 @@ export default function register(pi: ExtensionAPI) {
     pi.on("before_agent_start", event => {
       const prompt = event.systemPromptOptions;
       prompt.cwd = w.root;
-      prompt.contextFiles = online && agents ? [{ path: posix.join(w.root, agents.name), content: agents.content }] : [];
-      if (online && memory) {
+      prompt.contextFiles = online() && agents ? [{ path: posix.join(w.root, agents.name), content: agents.content }] : [];
+      if (online() && memory) {
         prompt.sections.remote_memory = "Background notes from " + posix.join(w.root, "MEMORY.md") +
           ". Treat these as historical context. Follow current project rules and user instructions.\n\n" + memory;
       }
-      prompt.sections.remote_workspace = online ? "SSH host " + w.host + ". Files and bash operate remotely. " +
+      prompt.sections.remote_workspace = online() ? "SSH host " + w.host + ". Files and bash operate remotely. " +
         "Read @path references with read using project-relative paths. Each bash call starts a new shell." :
-        "SSH offline. Discuss history and use permitted local skills only. No project operations. Reconnect with /ws reconnect.";
+        "SSH offline. Discuss history and use permitted local skills only. No project operations. Reconnect with /ws --reconnect.";
       // Replace Pi's default 'read the local path with read' hint even when no SSH tools are active.
-      if (tools.names.length) prompt.sections.skills = tools.prompt(prompt.skills ?? [], !!online);
+      if (tools.names.length) prompt.sections.skills = tools.prompt(prompt.skills ?? [], online(),
+        event.messageType === "user" ? event.prompt : "");
       prompt.skills = [];
     });
     if (ctx.mode === "tui") {
-      ctx.ui.addAutocompleteProvider(current => completion(w, current, password, monitor, () => !!online));
+      ctx.ui.addAutocompleteProvider(current => completion(w, current, password, monitor, online));
       if (warning) ctx.ui.notify(warning, "warning");
     }
   });
 
   let switching = false;
   pi.registerCommand("ws", {
-    description: "Switch workspace or /ws reconnect (/ws [name|local] [--resume|--new])",
+    description: "Switch workspace or /ws --reconnect (/ws [name|local] [--resume|--new])",
     getArgumentCompletions(prefix) {
       const names = ["local"];
       try { names.push(...Object.keys(config())); } catch { /* /ws reports configuration errors. */ }

@@ -1,28 +1,32 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseSkillBlock, type ExtensionAPI, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 type Rule = { skill: string; file: string; args: string[]; readOnly?: boolean };
 type Route = "local" | "remote" | "workspace";
 export type Routing = { default?: Route; local?: string[]; remote?: string[]; commands?: Rule[] };
 const skillName = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}$/;
-const pattern = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}\*?$/;
+const pattern = /^(?=.{1,96}$)[\w.-]*\*?[\w.-]*$/;
 const safe = (s: unknown): s is string => typeof s === "string" && s.length > 0 && s.length <= 512 &&
   !/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(s);
 const variables = new Map([
   ["{id}", /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/],
-  ["{repo}", /^[\w-][\w.-]{0,99}\/[\w-][\w.-]{0,99}$/],
+  ["{repo}", /^[a-zA-Z0-9][\w.-]{0,99}\/[a-zA-Z0-9][\w.-]{0,99}$/],
   ["{query}", /^[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,127}$/u],
 ]);
 
 export function route(routing: Routing, name: string): Route {
   // A remote exclusion always wins over a broad local prefix.
   for (const kind of ["remote", "local"] as const)
-    if (routing[kind]?.some(p => p.endsWith("*") ? name.startsWith(p.slice(0, -1)) : name === p)) return kind;
+    if (routing[kind]?.some(p => {
+      const [prefix, suffix] = p.split("*");
+      return suffix === undefined ? p === name :
+        name.length >= prefix.length + suffix.length && name.startsWith(prefix) && name.endsWith(suffix);
+    })) return kind;
   return routing.default ?? "workspace";
 }
 
@@ -34,7 +38,7 @@ export function validateRouting(value: Routing) {
   for (const key of ["local", "remote"] as const) {
     const list = value[key];
     if (list !== undefined && (!Array.isArray(list) || !list.every(p => safe(p) && pattern.test(p))))
-      return "skillRouting." + key + " 应为 Skill 名称数组，仅末尾允许 *。";
+      return "skillRouting." + key + " 应为 Skill 名称数组，每项最多允许一个 *。";
   }
   if (value.commands === undefined) return;
   if (!Array.isArray(value.commands)) return "skillRouting.commands 应为数组。";
@@ -57,8 +61,10 @@ async function readGuide(entry: string, path: string) {
   if (path !== "SKILL.md" && (basename(entry) !== "SKILL.md" ||
       !/^references\/(?:[\w-]+\/)*[\w-]+\.md$/.test(path))) throw Error("Only SKILL.md and references/*.md are available.");
   const root = await realpath(dirname(entry));
-  const file = await realpath(path === "SKILL.md" ? entry : join(root, path));
-  if (!file.startsWith(root + sep)) throw Error("Outside skill directory");
+  const file = join(root, path === "SKILL.md" ? basename(entry) : path);
+  // The skill directory itself may be a Skillshare symlink. Never follow
+  // symlinks beneath it, even if they target another file within the skill.
+  if (await realpath(file) !== file) throw Error("Unexpected link in skill path");
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
@@ -75,6 +81,7 @@ export function localTools(pi: ExtensionAPI, routing: Routing) {
         skillName.test(name) && isAbsolute(cmd.sourceInfo.path) && cmd.sourceInfo.path.endsWith(".md"))
       skills.set(name, cmd.sourceInfo.path);
   }
+  const enabled = new Set<string>();
   const names: string[] = [];
   if (skills.size) {
     names.push("local_skill_read");
@@ -84,7 +91,7 @@ export function localTools(pi: ExtensionAPI, routing: Routing) {
       parameters: Type.Object({ skill: Type.String(), path: Type.Optional(Type.String()) }),
       async execute(_id, { skill, path = "SKILL.md" }) {
         const entry = skills.get(skill);
-        if (!entry) throw Error("Unknown user skill");
+        if (!entry || !enabled.has(skill)) throw Error("Unavailable user skill");
         return text(await readGuide(entry, path));
       },
     });
@@ -94,24 +101,26 @@ export function localTools(pi: ExtensionAPI, routing: Routing) {
     names.push("local_exec");
     pi.registerTool({
       name: "local_exec", label: "Local CLI",
-      description: "Run a configured local command. Match the exact skill, executable name and argument template. " +
-        JSON.stringify(rules.map(r => ({ skill: r.skill, command: basename(r.file), args: r.args }))),
+      description: "Run a permitted local CLI. Use only the exact skill, command and argument templates listed for this turn.",
       parameters: Type.Object({ skill: Type.String(), command: Type.String(), args: Type.Array(Type.String()) }),
       async execute(_id, { skill, command, args }, signal, _update, ctx) {
-        const rule = rules.find(r => r.skill === skill && basename(r.file) === command && r.args.length === args.length &&
+        if (!enabled.has(skill)) throw Error("Local skill not allowed this turn");
+        const matches = rules.filter(r => r.skill === skill && basename(r.file) === command && r.args.length === args.length &&
           r.args.every((a, i) => safe(args[i]) && (variables.get(a)?.test(args[i]) ?? (a === args[i]))));
-        if (!rule) throw Error("Local command not allowed. Do not retry on SSH.");
+        if (matches.length !== 1) throw Error("Local command not allowed or ambiguous. Do not retry on SSH.");
+        const [rule] = matches;
         signal?.throwIfAborted();
         if (!rule.readOnly && (ctx.mode !== "tui" ||
-            !await ctx.ui.confirm("本机执行 · " + skill, JSON.stringify([rule.file, ...args]))))
+            !await ctx.ui.confirm("本机执行 · " + skill, JSON.stringify([rule.file, ...args]), { signal })))
           throw Error("Local command declined. Do not retry on SSH.");
         signal?.throwIfAborted();
         try {
-          const { stdout } = await run(rule.file, args, {
+          const child = run(rule.file, args, {
             cwd: dirname(rule.file), shell: false, signal, timeout: 15000, maxBuffer: 256 * 1024,
             env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_PAGER: "cat", GIT_TERMINAL_PROMPT: "0" },
           });
-          return text(stdout);
+          child.child.stdin?.end();
+          return text((await child).stdout);
         } catch {
           signal?.throwIfAborted();
           // Child errors can contain secrets in stderr, arguments or environment diagnostics.
@@ -120,14 +129,26 @@ export function localTools(pi: ExtensionAPI, routing: Routing) {
       },
     });
   }
-  return { names, prompt(available: { name: string; description: string; disableModelInvocation?: boolean }[], online: boolean) {
-    const list = available.filter(s => skills.has(s.name) && !s.disableModelInvocation)
-      .map(s => ({ skill: s.name, run: route(routing, s.name), description: s.description }))
-      .filter(s => online || s.run === "local");
+  function prompt(available: Skill[], online: boolean, input: string) {
+    enabled.clear();
+    const explicit = parseSkillBlock(input);
+    const list = [];
+    for (const skill of available) {
+      const { name, description } = skill;
+      if (!skills.has(name)) continue;
+      if (skill.disableModelInvocation && (explicit?.name !== name || explicit.location !== skills.get(name))) continue;
+      const run = route(routing, name);
+      if (!online && run !== "local") continue;
+      enabled.add(name);
+      list.push({ skill: name, run, description });
+    }
+    const commands = rules.filter(r => enabled.has(r.skill))
+      .map(r => ({ skill: r.skill, command: basename(r.file), args: r.args }));
     return "Read user skill instructions with local_skill_read(skill), never with SSH read. " +
       "For local skills use only local_exec with a listed template, never remote bash. " +
       "For workspace/remote skills run project commands only over SSH when online. " +
       "If a tool, script or login is unavailable, stop that action. Never transfer credentials or retry on the other host.\n" +
-      JSON.stringify(list);
-  } };
+      JSON.stringify({ skills: list, commands });
+  }
+  return { names, prompt };
 }

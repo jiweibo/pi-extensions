@@ -480,6 +480,7 @@ export function request(w: Workspace, op: Operation, data: Record<string, unknow
       if (code === 255 || code === null) {
         const kind = classifySshFailure(stderr, code);
         report?.(kind === "remote" || kind === "unknown" ? "verify" : kind);
+        if (op === "probe") return fail(new SshCheckError(kind, w.host, code, stderr));
       } else {
         report?.("ready");
       }

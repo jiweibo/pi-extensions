@@ -6,12 +6,13 @@
 
 本机需要 Pi 和 OpenSSH。服务器需要 Python 3 和 Bash，无需安装 Pi 或常驻服务。扩展在 Pi 1.10.0 上测试。
 
-用 curl 直接安装。四个文件全部下载成功后才会安装。若目标目录已存在，命令会停止，请先查看[更新说明](#更新和卸载)。
+用 Git 确定当前 main 的提交，再用 curl 安装。四个文件全部下载成功后才会安装。若目标目录已存在，命令会停止，请先查看[更新说明](#更新和卸载)。
 
 ```bash
 (
   set -eu
-  ref=main
+  ref=$(git ls-remote https://github.com/jiweibo/pi-extensions.git refs/heads/main | cut -f1)
+  test "${#ref}" = 40
   dir="$HOME/.pi/agent/extensions/pi-remote-workspace"
   if [ -e "$dir" ] || [ -L "$dir" ]; then echo "Already exists: $dir" >&2; exit 1; fi
   mkdir -p "$HOME/.pi/agent/extensions"
@@ -84,7 +85,7 @@ ssh -o BatchMode=yes dev-server 'if command -v python3 >/dev/null 2>&1; then com
 
 ### SSH 密码与认证
 
-进入远程工作区前，扩展会先用 `BatchMode=yes` 检查密钥、SSH agent 和主机连接。如果 SSH 返回需要 `password` 或 `keyboard-interactive`，Pi 会在切换会话前打开密码输入框。输入内容以掩码显示，不会写入 `workspaces.json`、Pi 会话或远端项目，只在当前 Pi 进程内缓存，直到退出或重新加载扩展。密码错误最多重新输入三次。
+新建或直接切换到远程工作区前（显式恢复时在选择历史会话后），扩展会先用 `BatchMode=yes` 检查密钥、SSH agent 和主机连接。如果 SSH 返回需要 `password` 或 `keyboard-interactive`，Pi 会打开密码输入框。输入内容以掩码显示，不会写入 `workspaces.json`、Pi 会话或远端项目，只在当前 Pi 进程内缓存，直到退出或重新加载扩展。密码错误最多重新输入三次。
 
 推荐优先使用 SSH key 和 agent。这样可以避免每次启动 Pi 输入密码，也能把私钥口令交给系统钥匙串或 agent 管理。
 
@@ -137,7 +138,7 @@ ssh dev-server 'true'
 }
 ```
 
-路由根据 Skill 名称精确匹配或按末尾 `*` 匹配前缀。顺序为 remote、local、default，默认 workspace。模型会看到每个可自动加载的 Skill 的执行位置。离线时仅推荐 local。路由用于指导模型选择工具，扩展不解析任意 Bash 的意图，也不会把远端命令改成本地执行。
+路由根据 Skill 名称精确匹配或使用一个 `*` 匹配任意长度的字符。顺序为 remote、local、default，默认 workspace。模型会看到每个可自动加载的 Skill 的执行位置。离线时只允许 local Skill。标记为仅手动触发的 Skill 及其命令模板只在显式调用的当前轮可用。路由用于指导模型选择工具，扩展不解析任意 Bash 的意图，也不会把远端命令改成本地执行。
 
 `local_exec` 只接受已安装、路由为 local 的用户级 Skill 和匹配的命令。例如上面的搜索对应 `{"skill":"smartwork-doc","command":"dws","args":["doc","search","GPU 性能"]}`。使用 `execFile` 直接执行，工作目录为程序所在目录，限时 15 秒，输出上限 256 KiB。每个参数独立匹配，只有以下三个完整参数可以替换。
 
@@ -184,11 +185,11 @@ ssh dev-server 'true'
 - **连接中**使用警告色。切换前的检查失败或取消选择时，状态栏会恢复原工作区。
 - **已绑定**在有本地 Skill 工具时附加 `Hybrid`，用主题强调色加粗 `SSH 工作区名`，后面显示主机和远端项目根目录。窗口较窄时，Pi 从右侧截断。
 - **会话中断线**时，底栏用错误色显示原因，例如 `SSH unavailable · vllm · 网络异常`。连接恢复后自动显示原工作区。需要立即检查时，运行 `/ws vllm`（换成当前工作区名），会话和历史保持不变。
-- **启动时不可用**会显示 `SSH unavailable · vllm`，已校验的会话保留对话和本地能力。检查连接后执行 `/ws reconnect`。
+- **启动时不可用**会显示 `SSH unavailable · vllm`，已校验的会话保留对话和本地能力。检查连接后执行 `/ws --reconnect`。
 
 命令、文件操作和 `@` 补全遇到明确的 SSH 错误时会直接更新底栏。距上次连接结果 15 秒后，Pi 终端会用 `ssh … true` 检查当前远端，最多等待 8 秒。检查只验证 SSH 能否执行命令，不读取项目文件。普通命令报错、文件不存在、按 Esc 取消均不会触发断线提示。扩展不会自动重放操作，也不会回退到本机。
 
-后台检查沿用当前会话的认证方式。密码登录会复用内存中的密码，认证失败后暂停自动检查，不弹窗或反复尝试。请修复认证后执行 `/ws reconnect`。切换工作区、重新加载或退出会停止原会话的检查。本地和 RPC 会话不启动后台检查。
+后台检查沿用当前会话的认证方式。密码登录会复用内存中的密码，认证失败后暂停自动检查，不弹窗或反复尝试。请修复认证后执行 `/ws --reconnect`。切换工作区、重新加载或退出会停止原会话的检查。本地和 RPC 会话不启动后台检查。
 
 ### 中断远端任务
 
