@@ -1,4 +1,3 @@
-import { validateRouting, type Routing } from "./local.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -89,10 +88,6 @@ function syntaxProblem(source: string, error: SyntaxError) {
 }
 
 export function loadConfig(path: string, optional = false): Config {
-  return loadSettings(path, optional).targets;
-}
-
-export function loadSettings(path: string, optional = false): { targets: Config; routing: Routing } {
   let source: string;
   try {
     if (!statSync(path).isFile()) throw new WorkspaceConfigError(path, "此路径应指向普通 JSON 文件。");
@@ -103,7 +98,7 @@ export function loadSettings(path: string, optional = false): { targets: Config;
     if (code === "ENOENT") {
       if (basename(path) === "workspaces.json" && existsSync(pathJoin(dirname(path), "workspace.json")))
         throw new WorkspaceConfigError(path, "发现 workspace.json，请将文件名改为 workspaces.json。");
-      if (optional) return { targets: {}, routing: {} };
+      if (optional) return {};
       throw new WorkspaceConfigError(path, '找不到文件，请创建配置，例如 {"dev":{"host":"server","root":"/project"}}。');
     }
     if (code === "EACCES" || code === "EPERM")
@@ -121,14 +116,6 @@ export function loadSettings(path: string, optional = false): { targets: Config;
     throw new WorkspaceConfigError(path, '顶层必须是以工作区名为键的 JSON 对象，例如 {"dev":{"host":"server","root":"/project"}}。');
   rejectDuplicateKeys(source, path);
   const problems: string[] = [];
-  // Preserve existing workspaces literally named skillRouting.
-  let routing: Routing = {};
-  if (Object.hasOwn(config, "skillRouting") && !Object.hasOwn(config.skillRouting ?? {}, "host")) {
-    routing = config.skillRouting as Routing;
-    const problem = validateRouting(routing);
-    if (problem) problems.push(problem);
-    delete config.skillRouting;
-  }
   for (const [name, target] of Object.entries(config)) {
     if (name === "local") problems.push("local 是本地工作区的保留名称，请改名。");
     if (!workspaceName.test(name)) {
@@ -161,7 +148,7 @@ export function loadSettings(path: string, optional = false): { targets: Config;
     }
   }
   if (problems.length) throw new WorkspaceConfigError(path, problems.join("\n"));
-  return { targets: config, routing };
+  return config;
 }
 
 export function workspace(config: Config, name: string, path = "workspaces.json"): Workspace {

@@ -30,7 +30,7 @@ CALLS = [
 EXTRA_CALLS = {
     16: ("bash", {"command": "exec bash interrupt.sh model"}),
     17: ("local_skill_read", {"skill": "fixture-docs"}),
-    18: ("local_exec", {"skill": "fixture-docs", "command": "fixture-cli", "args": ["show", "42"]}),
+    18: ("local_exec", {"command": "fixture-query", "args": ["lookup", "42"], "reason": "Find synthetic docs"}),
 }
 
 
@@ -126,6 +126,9 @@ wait
     ssh.write_text("#!/bin/sh\nexec " + shlex.quote(shutil.which("ssh")) +
                    " -F " + shlex.quote(str(d/"config")) + ' "$@"\n')
     ssh.chmod(0o700)
+    cli = d/"bin/fixture-query"
+    cli.write_text('#!/bin/sh\nprintf "DOC_%s" "$2"\n')
+    cli.chmod(0o700)
     pi_bin = os.environ.get("PI_TEST_BIN", str(HERE/"node_modules/.bin"))
     env = dict(HOME=str(home), TERM="xterm-256color", LANG="en_US.UTF-8", PI_OFFLINE="1", TMPDIR=str(d),
                PATH=os.pathsep.join([str(d/"bin"), pi_bin, os.environ["PATH"]]),
@@ -248,7 +251,7 @@ export default function(pi) {
                absent=["RULE_SHADOWED", "DETAIL_ON_DEMAND", "RULE_LOCAL", "remember LOCAL", "NOTES_B_ORIGINAL"])
         assert (a/"pi-generated.txt").read_text() == "changed\n"
         assert not (local/"pi-generated.txt").exists() and not (b/"pi-generated.txt").exists()
-        assert {t["function"]["name"] for t in SEEN[1]["tools"]} == {"read", "edit", "write", "bash"}
+        assert {t["function"]["name"] for t in SEEN[1]["tools"]} == {"read", "edit", "write", "bash", "local_exec"}
         for request in SEEN[4:6]:
             assert request["messages"][-1]["content"] == "changed\n"
 
@@ -406,12 +409,6 @@ export default function(pi) {
         guide = agent/"skills/fixture-docs/SKILL.md"
         guide.parent.mkdir(parents=True)
         guide.write_text("---\nname: fixture-docs\ndescription: Find synthetic docs\n---\nSYNTHETIC_GUIDE")
-        cli = d/"bin/fixture-cli"
-        cli.write_text('#!/bin/sh\nprintf "DOC_%s" "$2"\n')
-        cli.chmod(0o700)
-        routing = {"local": ["fixture-*"], "commands": [
-            {"skill": "fixture-docs", "file": str(cli), "args": ["show", "{id}"], "readOnly": True}]}
-        target.write_text(json.dumps({**config, "skillRouting": routing}))
         (d/"known").rename(d/"disabled")
         send("/reload")
         expect("SSH unavailable · b · Offline")
@@ -419,6 +416,10 @@ export default function(pi) {
         expect("SSH offline · b")
         assert not any((folder/"offline-write").exists() for folder in (a, b, local))
         send("look up synthetic docs offline")
+        expect("允许本次")
+        p.send("j")  # Move from deny to allow once.
+        settle(.25)
+        p.send("\r")
         expect("SYNTHETIC_REPLY_19")
         assert {t["function"]["name"] for t in SEEN[16]["tools"]} == {"local_skill_read", "local_exec"}
         assert "SYNTHETIC_GUIDE" in str(SEEN[17]["messages"][-1])
