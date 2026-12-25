@@ -56,13 +56,14 @@ class Profiles(unittest.TestCase):
 
     def test_expected_cases(self):
         self.assertEqual(suite.expected_cases("quick"), [
-            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian"])
+            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian",
+            "types/btw", "unit/btw"])
         self.assertEqual(suite.expected_cases("full"), suite.expected_cases("quick") + [
             "pty/remote-workspace", "pty/obsidian", "fullscreen/remote-workspace",
             "fullscreen/obsidian", "tmux/remote-workspace", "tmux/obsidian"])
 
     def test_profile_success(self):
-        for profile, count in (("quick", 4), ("full", 10)):
+        for profile, count in (("quick", 6), ("full", 12)):
             self.assertEqual(suite.summarize(self.rows(profile), profile),
                              ("PASS", {"PASS": count, "FAIL": 0, "SKIP": 0}))
 
