@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import register from "../index.ts";
 
@@ -33,7 +33,8 @@ function setup(stream = async function* () { yield done("完成"); }) {
       custom(factory, options) {
         assert.equal(options.overlay, true);
         return new Promise(resolve => {
-          const tui = { terminal: { rows: 16 }, requestRender() { s.renders++; } };
+          s.options = options.overlayOptions;
+          const tui = s.tui = { terminal: { rows: 16 }, requestRender() { s.renders++; } };
           const theme = { bold: s => s, fg: (_, s) => s, bg: (_, s) => s };
           s.view = factory(tui, theme, {}, resolve);
         });
@@ -139,7 +140,7 @@ test("sanitizes, pads every row, scrolls and reflows across narrow terminals", a
   await s.start("test\x07");
   for (const w of [1, 4, 8, 17, 50, 95]) {
     const rows = s.view.render(w);
-    assert.equal(rows.length, 12);
+    assert.equal(rows.length, 16);
     assert.ok(rows.every(row => visibleWidth(row) === w), "width " + w);
     assert.doesNotMatch(rows.join("").replaceAll("\x1b[0m", ""), /[\x07\x1b]/);
   }
@@ -240,4 +241,138 @@ test("only the retained messages on the selected branch enter the request", asyn
   await s.start("Q");
   assert.deepEqual(s.calls[0].payload.history.map(t => t.text), ["edited", "latest"]);
   await s.close();
+});
+
+test("a short answer covers every cell including after a resize", async () => {
+  const s = setup();
+  await s.start("检查");
+  assert.deepEqual(s.options, { width: "100%", maxHeight: "100%", margin: 0, anchor: "top-left" });
+  for (const [rows, cols] of [[24, 96], [7, 30], [36, 142], [2, 8], [1, 1]]) {
+    s.tui.terminal.rows = rows;
+    s.view.invalidate();
+    const frame = s.view.render(cols);
+    assert.equal(frame.length, rows);
+    assert.ok(frame.every(line => visibleWidth(line) === cols));
+  }
+  s.tui.terminal.rows = 16;
+  assert.match(s.screen(), /\/btw --last/);
+  await s.close();
+});
+
+test("reopen retains the reading position without needing a model or reading main messages", async () => {
+  const s = setup(async function* () { yield done("line\n".repeat(40) + "LAST_ROW"); });
+  await s.start("临时问题");
+  s.screen();
+  s.view.handleInput("G");
+  assert.match(s.screen(), /LAST_ROW/);
+  await s.close();
+  const previous = s.view;
+  s.ctx.model = undefined;
+  s.ctx.sessionManager.buildSessionProjection = () => assert.fail("read transcript");
+  await s.start("--last");
+  assert.notEqual(s.view, previous);
+  assert.match(s.screen(), /LAST_ROW/);
+  s.view.handleInput("g");
+  assert.match(s.screen(), /临时问题/);
+  await s.close();
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.session.getEntries().length, 0);
+});
+
+test("partial answers can be recovered without restarting a cancelled stream", async () => {
+  const gate = Promise.withResolvers();
+  const s = setup(async function* () {
+    yield { type: "text_delta", delta: "已收到的内容" };
+    await gate.promise;
+    yield done("不该显示");
+  });
+  await s.start("--no-context 临时问题");
+  await s.close("q");
+  gate.resolve();
+  await tick();
+  await s.start("--last");
+  assert.match(s.screen(), /已收到的内容/);
+  assert.match(s.screen(), /已取消/);
+  assert.doesNotMatch(s.screen(), /不该显示|回答中/);
+  await s.close();
+  assert.equal(s.calls.length, 1);
+});
+
+test("only the latest five are kept, switching and clearing do not send prompts", async () => {
+  const s = setup();
+  for (let n = 1; n <= 6; n++) {
+    await s.start("question-" + n);
+    await s.close();
+  }
+  await s.start("--last");
+  assert.match(s.screen(), /question-6/);
+  for (let n = 0; n < 6; n++) s.view.handleInput("\x1b[D");
+  assert.match(s.screen(), /question-2/);
+  s.view.handleInput("\x1b[C");
+  assert.match(s.screen(), /question-3/);
+  await s.close();
+  await s.command.handler("--clear", s.ctx);
+  await s.command.handler("--last", s.ctx);
+  assert.match(s.notes.at(-1), /没有/);
+  assert.equal(s.calls.length, 6);
+  assert.ok(s.calls.every(c => c.payload.history.length === 0));
+});
+
+test("a different session and shutdown both discard temporary questions", async () => {
+  const s = setup();
+  await s.command.handler("--last", s.ctx);
+  assert.match(s.notes.at(-1), /没有/);
+  await s.start("private");
+  await s.close();
+  s.ctx.sessionManager = SessionManager.inMemory();
+  await s.command.handler("--last", s.ctx);
+  assert.match(s.notes.at(-1), /没有/);
+  await s.start("private2");
+  s.shutdown();
+  await s.pending;
+  await s.command.handler("--last", s.ctx);
+  assert.match(s.notes.at(-1), /没有/);
+  assert.equal(s.calls.length, 2);
+});
+
+test("reopening after reflow keeps the visible paragraph and the end of the answer", async () => {
+  initTheme("dark", false);
+  const paragraphs = Array.from({ length: 50 }, (_, i) => "P" + i + " " + "正文".repeat(15));
+  const s = setup(async function* () { yield done(paragraphs.join("\n\n")); });
+  await s.start("Q");
+  const screen = width => s.view.render(width).join("\n");
+  screen(90);
+  s.view.handleInput("\x1b[6~");
+  s.view.handleInput("\x1b[6~");
+  const first = screen(90).match(/P\d+/)[0];
+  assert.notEqual(first, "P0");
+  await s.close();
+  await s.start("--last");
+  assert.equal(screen(30).match(/P\d+/)[0], first);
+  screen(90);
+  s.view.handleInput("G");
+  assert.match(screen(90), /P49/);
+  await s.close();
+  await s.start("--last");
+  assert.match(screen(30), /P49/);
+  await s.close();
+  assert.equal(s.calls.length, 1);
+});
+
+test("switch then jump or toggle before the next frame uses the selected reply", async () => {
+  initTheme("dark", false);
+  let n = 0;
+  const s = setup(async function* () { yield done(n++ ? "短" : "正文\n".repeat(80) + "**END**"); });
+  await s.start("long");
+  await s.close();
+  await s.start("short");
+  s.screen();
+  s.view.handleInput("\x1b[D");
+  s.view.handleInput("G");
+  assert.match(s.screen(), /END/);
+  assert.doesNotMatch(s.screen(), /\*\*END\*\*/);
+  s.view.handleInput("m");
+  assert.match(s.screen(), /\*\*END\*\*/);
+  await s.close();
+  assert.equal(s.calls.length, 2);
 });
