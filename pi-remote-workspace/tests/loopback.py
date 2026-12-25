@@ -27,6 +27,13 @@ CALLS = [
 ]
 
 
+EXTRA_CALLS = {
+    16: ("bash", {"command": "exec bash interrupt.sh model"}),
+    17: ("local_skill_read", {"skill": "fixture-docs"}),
+    18: ("local_exec", {"skill": "fixture-docs", "command": "fixture-cli", "args": ["show", "42"]}),
+}
+
+
 class Mock(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -37,8 +44,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if 2 <= i <= len(CALLS) + 1 or i == 16:
-            name, args = ("bash", {"command": "exec bash interrupt.sh model"}) if i == 16 else CALLS[i-2]
+        if 2 <= i <= len(CALLS) + 1 or i in EXTRA_CALLS:
+            name, args = EXTRA_CALLS[i] if i in EXTRA_CALLS else CALLS[i-2]
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function",
                      "id": "call_" + str(i), "function": {"name": name, "arguments": json.dumps(args)}}]}
         else:
@@ -344,6 +351,8 @@ export default function(pi) {
         send("/ws --new")
         expect("Host key verification failed")
         (d/"disabled").rename(d/"known")
+        send("/ws b")
+        expect_workspace("b")
         send('!echo AFTER_$(basename "$PWD")')
         expect("AFTER_remote B")
         expect_workspace("b")
@@ -389,6 +398,36 @@ export default function(pi) {
         checkpoint("reload")
         interrupt("manual", "!exec bash interrupt.sh manual")
         interrupt("model", "run the interrupt fixture")
+        # Resume the same session with no trusted SSH host, then reconnect in place.
+        guide = agent/"skills/fixture-docs/SKILL.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("---\nname: fixture-docs\ndescription: Find synthetic docs\n---\nSYNTHETIC_GUIDE")
+        cli = d/"bin/fixture-cli"
+        cli.write_text('#!/bin/sh\nprintf "DOC_%s" "$2"\n')
+        cli.chmod(0o700)
+        routing = {"local": ["fixture-*"], "commands": [
+            {"skill": "fixture-docs", "file": str(cli), "args": ["show", "{id}"], "readOnly": True}]}
+        target.write_text(json.dumps({**config, "skillRouting": routing}))
+        (d/"known").rename(d/"disabled")
+        send("/reload")
+        expect("SSH unavailable · b · Offline")
+        send("!touch offline-write")
+        expect("SSH offline · b")
+        assert not any((folder/"offline-write").exists() for folder in (a, b, local))
+        send("look up synthetic docs offline")
+        expect("SYNTHETIC_REPLY_19")
+        assert {t["function"]["name"] for t in SEEN[16]["tools"]} == {"local_skill_read", "local_exec"}
+        assert "SYNTHETIC_GUIDE" in str(SEEN[17]["messages"][-1])
+        assert "DOC_42" in str(SEEN[18]["messages"][-1])
+        (d/"disabled").rename(d/"known")
+        send("/ws reconnect")
+        expect_workspace("b")
+        send("verify hybrid recovery")
+        expect("SYNTHETIC_REPLY_20")
+        verify("look up synthetic docs offline", "FRESH_RULE_B", "DOC_42", absent=["RULE_LOCAL"])
+        assert {t["function"]["name"] for t in SEEN[19]["tools"]} == {
+            "read", "edit", "write", "bash", "local_skill_read", "local_exec"}
+        checkpoint("hybrid")
         target.unlink()
         send("/reload")
         expect("SSH unavailable · b · 配置错误")
@@ -400,7 +439,7 @@ export default function(pi) {
         p.expect(pexpect.EOF)
         p.close()
         assert p.exitstatus == 0
-        assert len(SEEN) == 16
+        assert len(SEEN) == 20
         print("PASS", mode, "resume, --new, rules, SSH failure, changed config and Esc for ! and bash")
     finally:
         p.close(force=True)
