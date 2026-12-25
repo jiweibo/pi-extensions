@@ -23,7 +23,7 @@ STAGES = {
     "obsidian": ["local-log", "remote-log", "summary-privacy-exit"],
 }
 MODES = ("pty", "fullscreen", "tmux")
-SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"))
+SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"), ("btw", "btw"))
 PROFILES = ("quick", "full")
 
 
@@ -149,7 +149,7 @@ def unit(root, env, suite, test):
         shutil.copyfile(ROOT/f"pi-{suite}"/name, folder/name)
     (folder/"package.json").write_text('{"type":"module","private":true}')
     check = ["tsc", "--noEmit"]
-    if suite == "obsidian":
+    if suite != "remote-workspace":
         check += ["--module", "NodeNext", "--target", "ES2023", "--strict", "--skipLibCheck", "index.ts"]
     for kind, cmd in [("types", check), ("unit", ["node", "--test", "--test-reporter=tap", f"tests/{test}.test.mjs"])]:
         label = kind + "/" + suite

@@ -36,8 +36,8 @@ Linux 和 macOS 三个 Job，无需 checkout、安装依赖或读取令牌。
 
 | Job | 内容 | 成功条件 |
 | --- | --- | --- |
-| Linux quick（Ubuntu 24.04） | 两组类型检查、两组单元测试、验收器和门禁自测 | JSON 4 PASS、0 FAIL、0 SKIP，全部自测通过 |
-| macOS ARM64 full（macos-26） | 两组类型检查、两组单测，以及普通 PTY/全屏 PTY/真实 tmux 各两套交互测试 | JSON 10 PASS、0 FAIL、0 SKIP |
+| Linux quick（Ubuntu 24.04） | 三组类型检查、三组单元测试、验收器和门禁自测 | JSON 6 PASS、0 FAIL、0 SKIP，全部自测通过 |
+| macOS ARM64 full（macos-26） | 三组类型检查、三组单测，以及普通 PTY/全屏 PTY/真实 tmux 各两套交互测试 | JSON 12 PASS、0 FAIL、0 SKIP |
 
 快速模式不创建 Python venv、不安装 pexpect/AsyncSSH、不检查 tmux 或执行交互场景；
 有意未选中的六组场景不是 SKIP。完整模式保持原有默认语义。JSON 新增
@@ -95,7 +95,7 @@ python3 -I tests/acceptance.py --profile full --setup --report pi-full.json
 
 | 总状态 | 退出码 | 判定 |
 | --- | --- | --- |
-| PASS | 0 | 所选 profile 的所有检查通过（quick 4 组，full 10 组） |
+| PASS | 0 | 所选 profile 的所有检查通过，检查组清单见报告中的 `environment.expected_cases` |
 | FAIL | 1 | 断言、执行、超时或准备失败。先查 JSON 里首个失败的阶段，再看终端诊断 |
 | SKIP | 2 | 没有失败，但依赖或环境限制使部分场景无法运行。缺 tmux 或禁止 Unix socket 时，仍跑两种 PTY |
 
