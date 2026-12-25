@@ -263,7 +263,7 @@ export default function register(pi: ExtensionAPI) {
       return;
     }
 
-    const tools = localTools(pi, w, ctx.cwd);
+    const tools = localTools(pi, w, ctx.cwd, ctx.mode === "tui");
     const { agents, memory, warning, password } = connection ?? {};
     reason = "SSH offline · " + w.name + " · /ws --reconnect";
     let health: SshHealth = "unknown";

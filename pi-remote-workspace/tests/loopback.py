@@ -30,7 +30,7 @@ CALLS = [
 EXTRA_CALLS = {
     16: ("bash", {"command": "exec bash interrupt.sh model"}),
     17: ("local_skill_read", {"skill": "fixture-docs"}),
-    18: ("local_exec", {"command": "gh", "args": ["pr", "view", "42", "--repo", "fixture/demo"]}),
+    18: ("local_exec", {"command": "fixture-query", "args": ["lookup", "42"], "reason": "Find synthetic docs"}),
 }
 
 
@@ -126,8 +126,8 @@ wait
     ssh.write_text("#!/bin/sh\nexec " + shlex.quote(shutil.which("ssh")) +
                    " -F " + shlex.quote(str(d/"config")) + ' "$@"\n')
     ssh.chmod(0o700)
-    cli = d/"bin/gh"
-    cli.write_text('#!/bin/sh\nprintf "DOC_%s" "$3"\n')
+    cli = d/"bin/fixture-query"
+    cli.write_text('#!/bin/sh\nprintf "DOC_%s" "$2"\n')
     cli.chmod(0o700)
     pi_bin = os.environ.get("PI_TEST_BIN", str(HERE/"node_modules/.bin"))
     env = dict(HOME=str(home), TERM="xterm-256color", LANG="en_US.UTF-8", PI_OFFLINE="1", TMPDIR=str(d),
@@ -417,6 +417,8 @@ export default function(pi) {
         assert not any((folder/"offline-write").exists() for folder in (a, b, local))
         send("look up synthetic docs offline")
         expect("允许本次")
+        p.send("j")  # Move from deny to allow once.
+        settle(.25)
         p.send("\r")
         expect("SYNTHETIC_REPLY_19")
         assert {t["function"]["name"] for t in SEEN[16]["tools"]} == {"local_skill_read", "local_exec"}

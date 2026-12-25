@@ -16,13 +16,13 @@ npm test
 
 ### 本地 Skill 与离线恢复
 
-使用临时 HOME、受控 PATH、合成 Skill、模拟 CLI 和模拟 SSH，覆盖纯工作区配置、热发现、同一会话混合操作、只读授权复用、按目标及程序隔离、撤销、写入确认、参数拒绝和认证错误脱敏。首次发现不启动 CLI。
+使用临时 HOME、受控 PATH、合成 Skill、模拟 CLI 和模拟 SSH，覆盖纯工作区配置、热发现、同一会话混合操作、陌生程序调用、精确参数授权、按目标及程序隔离、撤销、脚本逐次确认、参数拒绝和认证错误脱敏。首次发现不启动 CLI。
 
 ```bash
-node --test --test-name-pattern='flat workspaces|mixed operations|remembered reads|no shell|hot discovery|bundled SmartWork|cancelled SSH password|offline picker|invalid project policy' tests/workspace.test.mjs
+node --test --test-name-pattern='flat workspaces|mixed operations|exact grants|literal argv|project programs|hot discovery|CLI auth|cancelled SSH password|offline picker|invalid project policy' tests/workspace.test.mjs
 ```
 
-完整验收在普通终端、全屏和 tmux 使用实际 Pi 和临时回环 SSH。移走测试主机密钥记录后重载，会话只向模拟模型提供两个本地工具。模型读取合成 Skill，通过真实 Pi 弹窗允许本次调用，验证临时 gh 程序返回的合成查询结果。恢复密钥记录后运行 `/ws reconnect`，检查会话消息、规则和六个工具。该步骤记为 `hybrid`。
+完整验收在普通终端、全屏和 tmux 使用实际 Pi 和临时回环 SSH。移走测试主机密钥记录后重载，会话只向模拟模型提供两个本地工具。模型读取合成 Skill，通过真实 Pi 弹窗允许本次调用，验证临时 fixture-query 程序返回的合成查询结果。恢复密钥记录后运行 `/ws reconnect`，检查会话消息、规则和六个工具。该步骤记为 `hybrid`。
 
 ### 工作区配置报错
 

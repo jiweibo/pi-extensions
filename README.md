@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | [pi-exit](./pi-exit/) | 正常退出 Pi | `/exit` |
 | [pi-recall](./pi-recall/) | 全屏搜索并回看当前会话的消息和工具结果 | `/recall` |
-| [pi-remote-workspace](./pi-remote-workspace/) | 通过 SSH 开发，自动发现本地工具并按操作授权 | `/ws`、`/ws permissions` |
+| [pi-remote-workspace](./pi-remote-workspace/) | 通过 SSH 开发，自动发现用户 Skill，按完整命令授权本机 CLI | `/ws`、`/ws permissions` |
 | [pi-obsidian](./pi-obsidian/) | 保存到本地 Obsidian，默认[推荐目录并确认](./pi-obsidian/README.md#选择保存目录) | `/obsidian`、`/obsidian --summary`、`/obsidian --to 目录` |
 
 [MacBook 一键集成验收、持续集成与报告说明](./tests/README.md)

@@ -553,7 +553,7 @@ function instance(entries = [], sessionDir = join(tmp, "sessions")) {
           return "B";
         }
         selections.push({prompt,names});
-        return names[0];
+        return prompt.startsWith("本机执行") ? names[1] : names[0];
       } },
     newSession:async ({setup,withSession})=>{
       const added = [];
@@ -792,9 +792,9 @@ test("restore replaces the system cwd, local context and tools with remote equiv
   assert.ok(s.events.tool_call({toolName:"powershell"}).block);
   assert.equal(s.events.tool_call({toolName:"bash"}), undefined);
   assert.equal(s.events.input().action,"continue");
-  assert.equal(stripTerminalSequences(s.status.at(-1)), "SSH A · dev-a:" + root);
-  assert.deepEqual(s.active, [["read","write","edit","bash"]]);
-  assert.deepEqual(Object.keys(s.tools).sort(), ["bash","edit","read","write"]);
+  assert.equal(stripTerminalSequences(s.status.at(-1)), "SSH A · dev-a:" + root + " · Hybrid");
+  assert.deepEqual(s.active, [["read","write","edit","bash","local_exec"]]);
+  assert.deepEqual(Object.keys(s.tools).sort(), ["bash","edit","local_exec","local_skill_read","read","write"]);
   const event = { systemPromptOptions:{sections:{},contextFiles:[{path:"local"}]} };
   await s.events.before_agent_start(event);
   assert.equal(event.systemPromptOptions.cwd,root);
@@ -804,7 +804,7 @@ test("the themed workspace name survives narrow footers and failed or cancelled 
   const s = instance([saved(a)]);
   await s.start();
   const ready = theme.bold(theme.fg("accent", "SSH A")) + theme.fg("dim", " · ") +
-    theme.fg("text", a.host) + theme.fg("muted", ":" + a.root);
+    theme.fg("text", a.host) + theme.fg("muted", ":" + a.root) + theme.fg("accent", " · Hybrid");
   assert.deepEqual(s.status, [theme.fg("warning", "SSH connecting · A"), ready]);
   for (const width of [12, 20, 32, 48]) {
     const clipped = truncateToWidth(ready, width, "...");
@@ -837,7 +837,7 @@ test("an active workspace turns red on SSH loss and recovers without replaying c
   assert.equal(s.status.at(-1), theme.fg("error", "SSH unavailable · A · 网络异常"));
   assert.equal(requestCount() - before, 1);
   const count = s.status.length;
-  assert.deepEqual(s.active.at(-1), []);
+  assert.deepEqual(s.active.at(-1), ["local_exec"]);
   assert.ok(s.events.tool_call({toolName:"bash"}).block);
   assert.equal(s.events.user_bash().result.exitCode, 1);
   assert.equal(s.events.input().action, "continue");
@@ -1044,7 +1044,7 @@ test("missing, malformed or changed binding and unavailable SSH fail closed on r
     const s = instance([saved(data)]);
     const before = readFileSync(join(tmp,"requests"),"utf8");
     await s.start();
-    assert.deepEqual(s.active,[[]]);
+    assert.deepEqual(s.active, data?.name === "down" ? [["local_exec"]] : [[]]);
     assert.ok(s.events.tool_call({toolName:"write"}).block);
     assert.equal(s.events.user_bash().result.exitCode,1);
     assert.equal(s.events.input().action,data?.name === "down" ? "continue" : "handled");
@@ -1066,7 +1066,7 @@ test("standalone native install is repeatable, supports explicit overwrite and g
     {env:{HOME:home, PATH:process.env.PATH},stdio:"pipe"});
   install("pi-remote-workspace");
   install("pi-remote-workspace");
-  for (const file of ["index.ts","capabilities.ts","permissions.ts","local.ts","transport.ts","worker.py"])
+  for (const file of ["index.ts","permissions.ts","local.ts","transport.ts","worker.py"])
     assert.deepEqual(readFileSync(join(dir,file)), readFileSync(file));
   assert.ok(!existsSync(join(home,".local")));
   assert.ok(!existsSync(join(home,".pi/agent/extensions/pi-exit")));
@@ -1077,7 +1077,7 @@ test("standalone native install is repeatable, supports explicit overwrite and g
   assert.ok(!existsSync(join(dir,"index.ts")));
   assert.ok(!existsSync(join(home,".pi/agent/extensions/pi-exit")));
   install("--force", "pi-remote-workspace");
-  for (const file of ["index.ts","capabilities.ts","permissions.ts","local.ts","transport.ts","worker.py"])
+  for (const file of ["index.ts","permissions.ts","local.ts","transport.ts","worker.py"])
     assert.deepEqual(readFileSync(join(dir,file)), readFileSync(file));
 });
 
@@ -1090,12 +1090,16 @@ symlinkSync(file, join(skillDir,"references","escape.md"));
 writeFileSync(join(skillDir, ".env"), "synthetic");
 symlinkSync(join(skillDir, ".env"), join(skillDir, "references", "inside.md"));
 const grantDir = join(tmp,"pi-remote-workspace","permissions");
-const list = ["pr","list","--repo","owner/repo"];
-const view = ["pr","view","42","--repo","owner/repo"];
-const create = ["pr","create","--repo","owner/repo","--base","main","--head","feat/docs","--title","报告","--body","Test"];
+const list = ["lookup","--format","plain"];
+const view = ["lookup","42"];
 const fixture = 'echo "$1" >> "$HOME/local-log"\nprintf "%s" "$*"\n';
 
+const terminal = {columns:process.stdout.columns, rows:process.stdout.rows};
+afterEach(() => Object.assign(process.stdout,terminal));
+
 function hybrid(t, target = a) {
+  // Keep the mock terminal independent of the runner's PTY and TMPDIR length.
+  Object.assign(process.stdout,{columns:240,rows:40});
   const s = instance([saved(target)]);
   s.ctx.cwd = join(tmp,"checkout");
   s.ctx.skills = ["docs-query","generic","project"].map(name => ({
@@ -1107,11 +1111,11 @@ function hybrid(t, target = a) {
     await s.events.before_agent_start({systemPromptOptions:options, messageType:"user", prompt});
     return options;
   };
-  s.exec = (args, command="gh", signal) => s.tools.local_exec.execute("test",{command,args},signal,undefined,s.ctx);
+  s.exec = (args, command="fixture-cli", signal, options) => s.tools.local_exec.execute("test",{command,args,...options},signal,undefined,s.ctx);
   s.read = (skill,path) => s.tools.local_skill_read.execute("read",{skill,path});
-  if (!existsSync(join(tmp,"gh"))) writeExe("gh",fixture);
+  if (!existsSync(join(tmp,"fixture-cli"))) writeExe("fixture-cli",fixture);
   t.after(() => {
-    for (const name of ["gh","mcporter","skillshare","obsidian","dws","local-log","pi-remote-workspace"])
+    for (const name of ["fixture-cli","native-cli","redirect-cli","fresh-tool","local-log","pi-remote-workspace"])
       rmSync(join(tmp,name),{recursive:true,force:true});
   });
   return s;
@@ -1129,12 +1133,15 @@ test("mixed operations, user guides, manual invocation and reference boundaries"
   assert.deepEqual(s.active.at(-1), ["read","write","edit","bash","local_skill_read","local_exec"]);
   assert.match(stripTerminalSequences(s.status.at(-1)),/Hybrid/);
   assert.match(options.sections.skills,/docs-query/);
-  assert.match(options.sections.skills,/"gh"/);
-  assert.doesNotMatch(options.sections.skills,/"project"|"mcporter"/);
+  assert.match(options.sections.skills,/local_exec/);
+  assert.doesNotMatch(options.sections.skills,/"project"|"fixture-cli"/);
   assert.deepEqual(options.skills,[]);
   assert.ok(!options.sections.skills.includes(guide));
   assert.equal((await s.read("docs-query")).content[0].text,"Local guide");
   assert.equal((await s.read("docs-query","references/api.md")).content[0].text,"Local reference");
+  writeFileSync(join(skillDir,"references","指南 v2.1.md"),"Versioned guide");
+  assert.equal((await s.read("docs-query","references/指南 v2.1.md")).content[0].text,"Versioned guide");
+  assert.equal(s.tools.local_exec.executionMode,"sequential");
   for (const path of [file,"../SKILL.md","references/escape.md","references/inside.md","references/../SKILL.md","scripts/run.sh",".env"])
     await assert.rejects(s.read("docs-query",path));
   await assert.rejects(s.read("project"));
@@ -1151,132 +1158,186 @@ test("mixed operations, user guides, manual invocation and reference boundaries"
   await assert.rejects(s.read("docs-query"));
 });
 
-test("remembered reads are scoped to workspace, operation and exact program, and revocable", async t => {
+test("exact grants bind argument boundaries, workspace and program, persist privately and revoke", async t => {
   const s = hybrid(t);
   await s.start();
   await s.prompt();
-  let prompts = 0;
+  const binary = join(tmp,"native-cli");
+  symlinkSync("/bin/echo",binary);
+  const args = ["scan","private fixture"];
   s.ctx.ui.select = async (title,choices) => {
-    prompts++;
-    assert.match(title,/gh pr view/);
-    assert.match(title,/owner\/repo/);
-    assert.match(choices[1],/始终允许/);
-    return choices[1];
+    assert.ok(title.includes(JSON.stringify(["native-cli",...args])));
+    assert.match(title,/模型说明 test/);
+    assert.match(choices[2],/完全相同/);
+    return choices[2];
   };
-  await s.exec(view);
-  await s.exec(["pr","view","99","--repo","other/test"]);
-  assert.equal(prompts,1);
-  s.ctx.mode = "rpc";
-  await assert.rejects(s.exec(view),/交互终端/);
-  s.ctx.mode = "tui";
+  await s.exec(args,"native-cli",undefined,{reason:"test"});
   const path = join(grantDir,readdirSync(grantDir)[0]);
   assert.equal(statSync(path).mode & 0o777,0o600);
-  assert.ok(!readFileSync(path,"utf8").includes("owner/repo"));
+  assert.ok(!readFileSync(path,"utf8").includes("private fixture"));
   const next = hybrid(t);
   await next.start();
-  await next.prompt();
   next.ctx.ui.select = async () => undefined;
-  await next.exec(view);
-  await assert.rejects(next.exec(list),/declined/);
+  await next.exec(args,"native-cli");
+  for (const changed of [["scan","private","fixture"],["scan","other"],[...args,"--write"],args.slice().reverse()])
+    await assert.rejects(next.exec(changed,"native-cli"),/declined/);
+  next.ctx.mode = "rpc";
+  await assert.rejects(next.exec(args,"native-cli"),/交互终端/);
+  next.ctx.mode = "tui";
   const other = hybrid(t,b);
   await other.start();
-  await other.prompt();
   other.ctx.ui.select = async () => undefined;
-  await assert.rejects(other.exec(view),/declined/);
+  await assert.rejects(other.exec(args,"native-cli"),/declined/);
+  rmSync(binary);
+  symlinkSync("/usr/bin/printf",binary);
+  await assert.rejects(next.exec(args,"native-cli"),/declined/);
+  rmSync(binary);
+  symlinkSync("/bin/echo",binary);
   const manager = instance();
   manager.ctx.ui.confirm = async () => true;
   await manager.ws("permissions");
   assert.match(manager.notices.at(-1),/已撤销/);
   assert.ok(!existsSync(path));
-  await assert.rejects(next.exec(view),/declined/);
-  await s.exec(view);
-  writeExe("gh",fixture+"# replaced\n");
-  await assert.rejects(next.exec(view),/程序已变化/);
-  await next.prompt();
-  await assert.rejects(next.exec(view),/declined/);
+  await assert.rejects(next.exec(args,"native-cli"),/declined/);
 });
 
-test("no shell, no auth access, no non-interactive grants, writes prompt every time", async t => {
+test("literal argv, default deny, cancellation, scripts and interpreters never reuse approval", async t => {
   const s = hybrid(t);
   await s.start();
   await s.prompt();
   const before = requestCount();
-  for (const args of [["auth","token"],["pr","merge"],[...view,"--web"],["pr","list","--repo","-owner/repo"],
-      ["pr","view","$(id)","--repo","a/b"],["pr","list","--repo","a/-option"],["pr","list","--repo","a/b\n"]])
-    await assert.rejects(s.exec(args), /not allowed/);
-  for (const command of ["bash","/bin/sh",join(tmp,"gh"),"unknown"])
-    await assert.rejects(s.exec(list,command),/not allowed/);
+  for (const command of ["./fixture-cli","../fixture-cli",join(tmp,"fixture-cli"),"fixture-cli --flag","-i"])
+    await assert.rejects(s.exec(list,command),/CLI name/);
+  for (const arg of ["a\nb","x\0","x\x1b[2J","\u202eabc","x".repeat(1025)])
+    await assert.rejects(s.exec([arg]),/Invalid/);
+  await assert.rejects(s.exec(list,"missing"),/找不到/);
+  await assert.rejects(s.exec(list,undefined,AbortSignal.abort()),/abort/i);
   assert.equal(s.selections.length,0);
-  await assert.rejects(s.exec(list,"gh",AbortSignal.abort()),/abort/i);
-  s.ctx.ui.select = async () => undefined;
-  await assert.rejects(s.exec(list),/declined/);
-  s.ctx.mode = "rpc";
-  await assert.rejects(s.exec(list),/交互终端/);
-  await assert.rejects(s.exec(create),/交互终端/);
-  assert.ok(!existsSync(join(tmp,"local-log")));
-  s.ctx.mode = "tui";
-  let confirms = 0;
-  s.ctx.ui.confirm = async (_title,argv) => {
-    assert.deepEqual(JSON.parse(argv).slice(1),create);
-    return ++confirms === 1;
+  s.ctx.ui.select = async (_,choices) => {
+    assert.deepEqual(choices,["拒绝","允许本次"]);
+    return choices[0];
   };
-  await s.exec(create);
-  await assert.rejects(s.exec(create),/declined/);
-  assert.equal(confirms,2);
-  assert.equal(readFileSync(join(tmp,"local-log"),"utf8"),"pr\n");
+  await assert.rejects(s.exec(list),/declined/);
+  await assert.rejects(s.exec(["-c","true"],"bash"),/declined/);
+  await assert.rejects(s.exec(["--version"],"python3"),/declined/);
+  symlinkSync("/bin/echo",join(tmp,"native-cli"));
+  await assert.rejects(s.exec(["run","script.py"],"native-cli"),/declined/);
+  await assert.rejects(s.exec(["--eval","example"],"native-cli"),/declined/);
+  symlinkSync("/bin/echo",join(tmp,"gawk"));
+  t.after(()=>rmSync(join(tmp,"gawk"),{force:true}));
+  await assert.rejects(s.exec(["--version"],"gawk"),/declined/);
+  assert.ok(!existsSync(join(tmp,"local-log")));
+  const args = ["a b","$(touch SHOULD_NOT_EXIST)","; echo nope","*"];
+  let calls = 0;
+  s.ctx.ui.select = async (title,choices) => {
+    assert.ok(title.includes(JSON.stringify(["fixture-cli",...args])));
+    assert.equal(choices.length,2);
+    calls++;
+    return choices[1];
+  };
+  for (let i=0;i<2;i++) assert.equal((await s.exec(args)).content[0].text,args.join(" "));
+  assert.equal(calls,2);
+  assert.ok(!existsSync(join(tmp,"SHOULD_NOT_EXIST")));
   assert.ok(!existsSync(grantDir));
   assert.equal(requestCount(),before);
 });
 
-test("hot discovery adds and removes user skills and CLIs without SSH, login probes or reload", async t => {
+test("long approval pages reveal the full argv before offering execution", async t => {
+  const s = hybrid(t);
+  await s.start();
+  let shown = "", pages = 0;
+  const size = [process.stdout.columns,process.stdout.rows];
+  try {
+    process.stdout.columns = 40;
+    process.stdout.rows = 24;
+    s.ctx.ui.select = async (title,choices) => {
+      shown += title.replaceAll("\n","");
+      assert.ok(title.split("\n").length <= 8);
+      if (choices.includes("允许本次")) {
+        assert.ok(shown.includes("END_OF_ARGS"));
+        assert.ok(shown.includes("fixture-cli"));
+        return "允许本次";
+      }
+      assert.deepEqual(choices,["拒绝","下一页"]);
+      pages++;
+      return "下一页";
+    };
+    await s.exec(["文".repeat(990),"END_OF_ARGS"]);
+    assert.ok(pages > 1);
+    process.stdout.columns = 24;
+    await assert.rejects(s.exec(list),/放大终端/);
+  } finally {
+    [process.stdout.columns,process.stdout.rows] = size;
+  }
+});
+
+test("approved symlink keeps the CLI entry point and shows the canonical target", async t => {
+  const s = hybrid(t);
+  await s.start();
+  writeExe("fixture-cli",'printf "%s" "$0"');
+  const alias = join(tmp,"redirect-cli");
+  symlinkSync(join(tmp,"fixture-cli"),alias);
+  assert.equal((await s.exec([],"redirect-cli")).content[0].text,alias);
+  assert.ok(s.selections.at(-1).prompt.includes(join(tmp,"fixture-cli")));
+});
+
+test("project programs and executable replacement during approval fail closed", async t => {
+  const s = hybrid(t);
+  mkdirSync(s.ctx.cwd,{recursive:true});
+  t.after(()=>rmSync(s.ctx.cwd,{recursive:true,force:true}));
+  await s.start();
+  writeExe("checkout/tool",fixture);
+  symlinkSync(join(s.ctx.cwd,"tool"),join(tmp,"redirect-cli"));
+  await assert.rejects(s.exec(list,"redirect-cli"),/Unsafe/);
+  s.ctx.ui.select = async () => {
+    writeExe("fixture-cli",fixture+"# changed\n");
+    return "允许本次";
+  };
+  await assert.rejects(s.exec(list),/程序已变化/);
+  assert.ok(!existsSync(join(tmp,"local-log")));
+});
+
+test("hot discovery uses an unknown skill and CLI without probing, registration or reload", async t => {
   const s = hybrid(t);
   s.ctx.skills = [];
-  rmSync(join(tmp,"gh"));
+  s.ctx.cwd = tmp;
   await s.start();
-  assert.deepEqual(s.active.at(-1), ["read","write","edit","bash"]);
   const before = requestCount();
-  const dir = join(tmp,".agents/skills/new-tool");
+  const dir = join(tmp,".agents/skills/new-tool"), child = join(dir,"nested-tool");
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  mkdirSync(dir,{recursive:true});
+  mkdirSync(child,{recursive:true});
   writeFileSync(join(dir,"SKILL.md"),"---\ndescription: new guide\n---\nHot guide");
-  for (const command of ["mcporter","obsidian","skillshare","dws"]) writeExe(command,fixture);
+  writeFileSync(join(child,"SKILL.md"),"---\ndescription: nested guide\n---\nRun fresh-tool");
   const prompt = (await s.prompt()).sections.skills;
   assert.match(prompt,/new-tool/);
-  assert.doesNotMatch(prompt,/"dws"/);
-  assert.match((await s.read("new-tool")).content[0].text,/Hot guide/);
+  assert.match(prompt,/nested-tool/);
+  assert.match((await s.read("nested-tool")).content[0].text,/fresh-tool/);
+  await assert.rejects(s.exec(list,"fresh-tool"),/找不到/);
+  writeExe("fresh-tool",fixture);
   assert.ok(!existsSync(join(tmp,"local-log")));
-  assert.ok(s.active.at(-1).includes("local_exec"));
-  await s.exec(["call","Cooper.readContent","resourceId=42","appId=2","--output","json"],"mcporter");
-  await s.exec(["search","query=GPU 性能"],"obsidian");
-  await s.exec(["status","--json"],"skillshare");
-  await assert.rejects(s.exec(["eval","code=1"],"obsidian"),/not allowed/);
-  await assert.rejects(s.exec(["call","Cooper.delete","resourceId=42"],"mcporter"),/not allowed/);
-  await assert.rejects(s.exec(["sync"],"skillshare"),/not allowed/);
+  assert.equal((await s.exec(list,"fresh-tool")).content[0].text,list.join(" "));
+  writeFileSync(join(child,"helper.sh"),'printf "%s" "$PWD"');
+  assert.equal((await s.exec(["helper.sh"],"bash",undefined,{skill:"nested-tool"})).content[0].text,child);
+  await assert.rejects(s.exec(list,"fresh-tool",undefined,{skill:"project"}),/Unavailable/);
   rmSync(dir,{recursive:true});
-  for (const command of ["mcporter","obsidian","skillshare"]) rmSync(join(tmp,command));
+  rmSync(join(tmp,"fresh-tool"));
   assert.doesNotMatch((await s.prompt()).sections.skills,/new-tool/);
-  await assert.rejects(s.read("new-tool"));
-  assert.deepEqual(s.active.at(-1),["read","write","edit","bash"]);
+  await assert.rejects(s.read("nested-tool"));
+  await assert.rejects(s.exec(["helper.sh"],"bash",undefined,{skill:"nested-tool"}),/Unavailable/);
+  await assert.rejects(s.exec(list,"fresh-tool"),/找不到/);
+  assert.deepEqual(s.active.at(-1),["read","write","edit","bash","local_exec"]);
   assert.equal(requestCount(),before);
 });
 
-test("bundled SmartWork wrapper is discovered, auth errors are sanitized and never retried", async t => {
+test("CLI auth errors are sanitized and never retried", async t => {
   const s = hybrid(t);
-  s.ctx.cwd = tmp;
   await s.start();
-  const dir = join(tmp,"skills/smartwork-cli"), shared = join(dir,"smartwork-shared");
-  t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  mkdirSync(join(shared,"assets"),{recursive:true});
-  writeFileSync(join(dir,"SKILL.md"),"---\nname: smartwork-cli\ndescription: bundle\n---\n");
-  writeFileSync(join(shared,"SKILL.md"),"---\nname: smartwork-shared\ndescription: shared\n---\nShared");
-  writeFileSync(join(shared,"assets/dws-unix.sh"),'echo called >> "$HOME/local-log"\necho "401 PRIVATE" >&2\nexit 1\n',{mode:0o600});
-  writeExe("gh", `echo '{"code":401,"ok":false,"message":"token expired PRIVATE"}'`);
   const before = requestCount();
-  assert.match((await s.prompt()).sections.skills,/smartwork-shared/);
-  await assert.rejects(s.exec(view), e=>e.message.includes("gh auth login") && !e.message.includes("PRIVATE"));
-  await assert.rejects(s.exec(["doc","fetch","42","--app","knowledge"],"dws"),
-    e=>e.message.includes("重新登录") && !e.message.includes("PRIVATE"));
-  assert.equal(readFileSync(join(tmp,"local-log"),"utf8"),"called\n");
+  for (const output of ['echo "401 PRIVATE" >&2; exit 1', `echo '{"code":401,"ok":false,"message":"token expired PRIVATE"}'`]) {
+    writeExe("fixture-cli",'echo called >> "$HOME/local-log"\n'+output);
+    await assert.rejects(s.exec(view), e=>e.message.includes("重新登录 fixture-cli") && !e.message.includes("PRIVATE"));
+  }
+  assert.equal(readFileSync(join(tmp,"local-log"),"utf8"),"called\ncalled\n");
   assert.equal(requestCount(),before);
 });
 
