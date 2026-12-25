@@ -354,8 +354,12 @@ export default function(pi) {
         send("/ws b")
         expect_workspace("b")
         send('!echo AFTER_$(basename "$PWD")')
-        expect("AFTER_remote B")
-        expect_workspace("b")
+        # The ready footer was observed above. Fullscreen Pi only redraws
+        # changed rows, so a successful command need not emit it a second time.
+        previous = expect("AFTER_remote B")
+        assert "SSH unavailable" not in previous
+        if hasattr(p, "visible"):
+            p.visible("SSH b · loopB")
 
         checkpoint("host-key")
 
