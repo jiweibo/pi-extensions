@@ -12,6 +12,16 @@ import acceptance as suite
 
 
 class Harness(unittest.TestCase):
+    def test_default_install_only_includes_repository_extensions(self):
+        for args in ([], ["--force"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as home:
+                env = {"HOME": home, "PATH": os.environ["PATH"]}
+                subprocess.run(["sh", str(suite.ROOT / "install.sh"), *args], env=env, cwd=home,
+                               check=True, capture_output=True)
+                installed = Path(home) / ".pi/agent/extensions"
+                self.assertEqual({p.name for p in installed.iterdir()},
+                                 {"pi-exit", "pi-recall", "pi-remote-workspace", "pi-obsidian"})
+
     def test_partial_failure_skips_only_remaining_steps(self):
         stages = suite.STAGES["obsidian"]
         self.assertEqual(suite.stage_results(stages, "CHECK local-log\n", False),
@@ -70,14 +80,13 @@ class Profiles(unittest.TestCase):
 
     def test_expected_cases(self):
         self.assertEqual(suite.expected_cases("quick"), [
-            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian",
-            "types/btw", "unit/btw"])
+            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian"])
         self.assertEqual(suite.expected_cases("full"), suite.expected_cases("quick") + [
             "pty/remote-workspace", "pty/obsidian", "fullscreen/remote-workspace",
             "fullscreen/obsidian", "tmux/remote-workspace", "tmux/obsidian"])
 
     def test_profile_success(self):
-        for profile, count in (("quick", 6), ("full", 12)):
+        for profile, count in (("quick", 4), ("full", 10)):
             self.assertEqual(suite.summarize(self.rows(profile), profile),
                              ("PASS", {"PASS": count, "FAIL": 0, "SKIP": 0}))
 

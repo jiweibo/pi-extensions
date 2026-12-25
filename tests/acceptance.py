@@ -23,7 +23,7 @@ STAGES = {
     "obsidian": ["local-log", "remote-log", "summary-privacy-exit"],
 }
 MODES = ("pty", "fullscreen", "tmux")
-SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"), ("btw", "btw"))
+SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"))
 PROFILES = ("quick", "full")
 
 
