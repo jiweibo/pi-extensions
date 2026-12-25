@@ -17,13 +17,19 @@ function recent(ctx: ExtensionCommandContext) {
     let text = typeof msg.content === "string" ? msg.content :
       msg.content.flatMap(b => b.type === "text" ? [b.text] : []).join("\n");
     if (msg.role === "user") {
-      const skill = parseSkillBlock(text);
+      const skill = parseSkillBlock(text.trim());
       if (skill) text = skill.userMessage ?? "/skill:" + skill.name;
+      // An example inside a guide can look like the closing tag. Drop ambiguous
+      // or incomplete blocks instead of forwarding instructions as user text.
+      if (/<\/?skill(?:\s|>)/i.test(text)) continue;
     }
     text = text.trim();
     if (!text) continue;
     const limit = Math.min(left, 4000);
-    if (text.length > limit) text = "…" + text.slice(text.length - limit + 1);
+    if (text.length > limit) {
+      const tail = text.slice(text.length - limit + 1);
+      text = "…" + tail.replace(/^[\uDC00-\uDFFF]/, "");
+    }
     history.push({ role: msg.role, text });
     left -= text.length;
   }
@@ -51,8 +57,9 @@ export default function register(pi: ExtensionAPI) {
       const request = active = new AbortController();
       const { signal } = request;
       try {
+        const title = standalone ? "临时提问 · 仅发送问题" : "临时提问 · 参考最近对话";
         const question = (standalone ? input.slice("--no-context".length).trim() : input)
-          || (await ctx.ui.input(standalone ? "临时提问 · 仅发送问题" : "临时提问 · 参考最近对话"))?.trim();
+          || (await ctx.ui.input(title, undefined, { signal }))?.trim();
         if (!question || signal.aborted) return;
         const history = standalone ? [] : recent(ctx);
         const content = JSON.stringify({ history, question });

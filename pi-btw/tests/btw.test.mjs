@@ -186,3 +186,58 @@ test("standalone installation protects local changes", () => {
     assert.equal(readFileSync(file, "utf8"), "modified");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("ambiguous, incomplete and wrapped skill blocks never expose instructions", async () => {
+  const s = setup();
+  const open = '<skill name="review" location="/secret">';
+  s.session.appendMessage(user("保留此问题"));
+  s.session.appendMessage(user(open + "\nexample\n</skill>\n\nsecret tail\n</skill>\n\n检查"));
+  s.session.appendMessage(user(open + "\nsecret partial"));
+  s.session.appendMessage(user([text("prefix"), text(open + "\nsecret body\n</skill>")]));
+  s.session.appendMessage(user(open + "\nsecret\n</skill>\n\n正常提问"));
+  await s.start("Q");
+  assert.doesNotMatch(JSON.stringify(s.calls[0].context), /secret/);
+  assert.deepEqual(s.calls[0].payload.history.map(t => t.text), ["保留此问题", "正常提问"]);
+  await s.close();
+});
+
+test("history truncation does not split surrogate pairs", async () => {
+  const s = setup();
+  s.session.appendMessage(user("🙂" + "a".repeat(3998)));
+  s.session.appendMessage(user("x🙂" + "b".repeat(3998)));
+  await s.start("Q");
+  const history = s.calls[0].payload.history;
+  assert.ok(history.every(t => t.text.isWellFormed() && t.text.length <= 4000));
+  assert.ok(history[0].text.startsWith("🙂"));
+  assert.equal(history[1].text, "…" + "b".repeat(3998));
+  await s.close();
+});
+
+test("shutdown dismisses a pending question before any model call", async () => {
+  const s = setup();
+  let inputSignal;
+  s.ctx.ui.input = (_title, _placeholder, options) => {
+    inputSignal = options?.signal;
+    return new Promise(resolve => inputSignal?.addEventListener("abort", () => resolve(undefined)));
+  };
+  await s.start("");
+  s.shutdown();
+  assert.ok(inputSignal?.aborted);
+  await s.pending;
+  assert.equal(s.calls.length, 0);
+});
+
+test("only the retained messages on the selected branch enter the request", async () => {
+  const s = setup();
+  const sm = s.session;
+  const root = sm.appendMessage(user("before compaction"));
+  sm.appendMessage(user("sibling"));
+  sm.branch(root);
+  const kept = sm.appendMessage(user("old"));
+  sm.appendContextEdit(kept, { content: "edited" });
+  sm.appendCompaction("summary", kept, 123);
+  sm.appendMessage(user("latest"));
+  await s.start("Q");
+  assert.deepEqual(s.calls[0].payload.history.map(t => t.text), ["edited", "latest"]);
+  await s.close();
+});
