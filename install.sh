@@ -21,7 +21,7 @@ if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace pi-obsidian
 
 files() {
     case "$1" in
-        pi-remote-workspace) echo "local.ts transport.ts worker.py index.ts" ;;
+        pi-remote-workspace) echo "permissions.ts local.ts transport.ts worker.py index.ts" ;;
         pi-exit|pi-recall|pi-obsidian) echo "index.ts" ;;
     esac
 }

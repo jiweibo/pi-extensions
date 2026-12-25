@@ -1,68 +1,29 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
 import { promisify } from "node:util";
-import { parseSkillBlock, type ExtensionAPI, type Skill } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, parseFrontmatter, parseSkillBlock, type ExtensionAPI, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-type Rule = { skill: string; file: string; args: string[]; readOnly?: boolean };
-type Route = "local" | "remote" | "workspace";
-export type Routing = { default?: Route; local?: string[]; remote?: string[]; commands?: Rule[] };
+import { authorize } from "./permissions.ts";
+import type { Workspace } from "./transport.ts";
+
 const skillName = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}$/;
-const pattern = /^(?=.{1,96}$)[\w.-]*\*?[\w.-]*$/;
-const safe = (s: unknown): s is string => typeof s === "string" && s.length > 0 && s.length <= 512 &&
-  !/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(s);
-const variables = new Map([
-  ["{id}", /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/],
-  ["{repo}", /^[a-zA-Z0-9][\w.-]{0,99}\/[a-zA-Z0-9][\w.-]{0,99}$/],
-  ["{query}", /^[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,127}$/u],
-]);
-
-export function route(routing: Routing, name: string): Route {
-  // A remote exclusion always wins over a broad local prefix.
-  for (const kind of ["remote", "local"] as const)
-    if (routing[kind]?.some(p => {
-      const [prefix, suffix] = p.split("*");
-      return suffix === undefined ? p === name :
-        name.length >= prefix.length + suffix.length && name.startsWith(prefix) && name.endsWith(suffix);
-    })) return kind;
-  return routing.default ?? "workspace";
-}
-
-export function validateRouting(value: Routing) {
-  if (!value || typeof value !== "object" || Array.isArray(value) ||
-      Object.keys(value).some(k => !["local", "remote", "default", "commands"].includes(k)) ||
-      (value.default !== undefined && !["local", "workspace", "remote"].includes(value.default)))
-    return "skillRouting 仅支持 local、remote、default (workspace/local/remote) 和 commands。";
-  for (const key of ["local", "remote"] as const) {
-    const list = value[key];
-    if (list !== undefined && (!Array.isArray(list) || !list.every(p => safe(p) && pattern.test(p))))
-      return "skillRouting." + key + " 应为 Skill 名称数组，每项最多允许一个 *。";
-  }
-  if (value.commands === undefined) return;
-  if (!Array.isArray(value.commands)) return "skillRouting.commands 应为数组。";
-  for (const [i, rule] of value.commands.entries()) {
-    if (!rule || typeof rule !== "object" || Object.keys(rule).some(k => !["skill", "file", "args", "readOnly"].includes(k)) ||
-        !safe(rule.skill) || !skillName.test(rule.skill) || route(value, rule.skill) !== "local" ||
-        !safe(rule.file) || !isAbsolute(rule.file) || !skillName.test(basename(rule.file)) ||
-        !Array.isArray(rule.args) || !rule.args.length || !rule.args.every(a => safe(a) && (!/[{}]/.test(a) || variables.has(a))) ||
-        (rule.readOnly !== undefined && typeof rule.readOnly !== "boolean"))
-      return "skillRouting.commands[" + i + "] 需要本地 skill、绝对路径 file 和非空 args 数组。仅支持 {id}、{repo}、{query}，readOnly 为布尔值。";
-  }
-}
-
 const run = promisify(execFile);
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
 
 // Trust Pi's user scope only. A path from the model, a project or a session
-// record can never select the skill directory or the executable.
+// record can never select the skill directory or supply an executable path.
 async function readGuide(entry: string, path: string) {
-  if (path !== "SKILL.md" && (basename(entry) !== "SKILL.md" ||
-      !/^references\/(?:[\w-]+\/)*[\w-]+\.md$/.test(path))) throw Error("Only SKILL.md and references/*.md are available.");
+  if (path !== "SKILL.md" && (basename(entry) !== "SKILL.md" || !path.startsWith("references/") ||
+      !path.endsWith(".md") || unsafe.test(path) || path.includes("\\") ||
+      path.split("/").some(part => !part || part.startsWith("."))))
+    throw Error("Only SKILL.md and references/*.md are available.");
   const root = await realpath(dirname(entry));
   const file = join(root, path === "SKILL.md" ? basename(entry) : path);
-  // The skill directory itself may be a Skillshare symlink. Never follow
+  // The skill directory itself may be a symlink. Never follow
   // symlinks beneath it, even if they target another file within the skill.
   if (await realpath(file) !== file) throw Error("Unexpected link in skill path");
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -73,82 +34,208 @@ async function readGuide(entry: string, path: string) {
   } finally { await handle.close(); }
 }
 
-export function localTools(pi: ExtensionAPI, routing: Routing) {
-  const skills = new Map<string, string>();
-  for (const cmd of pi.getCommands()) {
-    const name = cmd.name.slice("skill:".length);
-    if (cmd.source === "skill" && cmd.name.startsWith("skill:") && cmd.sourceInfo.scope === "user" &&
-        skillName.test(name) && isAbsolute(cmd.sourceInfo.path) && cmd.sourceInfo.path.endsWith(".md"))
-      skills.set(name, cmd.sourceInfo.path);
+// Only inspect standard user roots. Existing skills filtered out by Pi must
+// stay filtered out. Pick up newly installed entries between turns, without
+// watching the filesystem or reloading the session.
+function userEntries() {
+  const paths = [];
+  for (const dir of [join(getAgentDir(), "skills"), join(homedir(), ".agents/skills")]) {
+    try {
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(".")) continue;
+        const path = name.endsWith(".md") ? join(dir, name) : join(dir, name, "SKILL.md");
+        if (existsSync(path)) paths.push(path);
+      }
+    } catch { /* Optional user directory. */ }
   }
-  const enabled = new Set<string>();
-  const names: string[] = [];
-  if (skills.size) {
-    names.push("local_skill_read");
-    pi.registerTool({
-      name: "local_skill_read", label: "Local skill",
-      description: "Read a user-installed skill by name, optionally a references/*.md guide. Never executes scripts.",
-      parameters: Type.Object({ skill: Type.String(), path: Type.Optional(Type.String()) }),
-      async execute(_id, { skill, path = "SKILL.md" }) {
-        const entry = skills.get(skill);
-        if (!entry || !enabled.has(skill)) throw Error("Unavailable user skill");
-        return text(await readGuide(entry, path));
-      },
-    });
+  return paths;
+}
+
+type Guide = Pick<Skill, "name" | "description" | "disableModelInvocation" | "filePath">;
+
+async function extraGuide(filePath: string) {
+  try {
+    const {frontmatter} = parseFrontmatter(await readGuide(filePath, "SKILL.md"));
+    const {name = basename(dirname(filePath)), description} = frontmatter;
+    if (typeof name === "string" && skillName.test(name) && typeof description === "string" && description.trim())
+      return {name, description, filePath, disableModelInvocation:frontmatter["disable-model-invocation"] === true};
+  } catch { /* Ignore incomplete installations. */ }
+}
+
+function failed(stdout: string) {
+  if (/^Error:/i.test(stdout)) return true;
+  if (!stdout.trimStart().startsWith("{")) return false;
+  try {
+    const result = JSON.parse(stdout);
+    return result.ok === false || result.success === false || String(result.code) === "401";
+  } catch { return false; }
+}
+
+function loginError(command: string, error: unknown) {
+  const {stderr, stdout} = error as { stderr?: string; stdout?: string };
+  if (/\b(401|unauthenticated|unauthorized|not logged in|login required|auth login|invalid token|token expired)\b|未登录|登录.*过期|认证失败/i.test(
+    String(stderr ?? "") + String(stdout ?? ""))) {
+    return Error("本机认证已失效，请在本机重新登录 " + command + " 后手动重试。不要转到 SSH。");
   }
-  const rules = (routing.commands ?? []).filter(r => skills.has(r.skill));
-  if (rules.length) {
-    names.push("local_exec");
-    pi.registerTool({
-      name: "local_exec", label: "Local CLI",
-      description: "Run a permitted local CLI. Use only the exact skill, command and argument templates listed for this turn.",
-      parameters: Type.Object({ skill: Type.String(), command: Type.String(), args: Type.Array(Type.String()) }),
-      async execute(_id, { skill, command, args }, signal, _update, ctx) {
-        if (!enabled.has(skill)) throw Error("Local skill not allowed this turn");
-        const matches = rules.filter(r => r.skill === skill && basename(r.file) === command && r.args.length === args.length &&
-          r.args.every((a, i) => safe(args[i]) && (variables.get(a)?.test(args[i]) ?? (a === args[i]))));
-        if (matches.length !== 1) throw Error("Local command not allowed or ambiguous. Do not retry on SSH.");
-        const [rule] = matches;
+  return Error("本机 CLI 失败，请检查应用、登录状态和输出大小。不要自动在远端重试。");
+}
+
+const unsafe = /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
+// Conservative hints for common runtimes, not a classification of arbitrary CLI behavior.
+const launcher = /^(?:[a-z]*sh|env|xargs|sudo|doas|exec|busybox|python|pypy|perl|ruby|php|lua|node(?:js)?|deno|bun|java|osascript|[mgn]?awk|tclsh|rscript|js|uvx?|npx|tsx|ts-node|run[-_]?script)(?:[\d.]+)?$/i;
+
+function canonical(path: string) {
+  try { return realpathSync(path); } catch { return path; }
+}
+
+// Resolve on demand. Never scan or probe installed programs. Drop relative
+// and project PATH entries for the child as well as for its initial lookup.
+function resolveProgram(command: string, cwd: string) {
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,127}$/.test(command)) throw Error("Expected a local CLI name, not a path.");
+  const project = canonical(cwd);
+  const exclude = project !== sep && project !== canonical(homedir());
+  const inProject = (path: string) => exclude &&
+    (path === project || path.startsWith(project + sep));
+  const dirs = (process.env.PATH ?? "").split(delimiter).filter(dir => isAbsolute(dir) && !inProject(canonical(dir)));
+  for (const dir of dirs) {
+    const executable = join(dir, command);
+    let file: string;
+    try {
+      file = realpathSync(executable);
+      accessSync(file, constants.X_OK);
+    } catch { continue; }
+    const stat = statSync(file, {bigint:true});
+    if (!stat.isFile()) continue;
+    if (unsafe.test(executable) || unsafe.test(file) || inProject(file) || (stat.mode & 0o022n)) throw Error("Unsafe local program path or permissions.");
+    const identity = [stat.dev, stat.ino, stat.size, stat.ctimeNs].join(":");
+    return {command, executable, file, identity, path:dirs.join(delimiter)};
+  }
+  throw Error("本机找不到可执行程序 " + command + "，请检查本机 PATH。不要转到 SSH。");
+}
+
+// Only offer persistence for native executables. Scripts, common launchers
+// and calls using a skill directory always require an interactive decision.
+function canRemember(command: string, file: string, args: string[]) {
+  if (args.some(arg => /^(?:-[ce]|--eval|--exec|--command|run|exec|eval)$|\.(?:[a-z]*sh|py|[cm]?js|ts|rb|pl|php|lua|awk)$/i.test(arg))) return false;
+  if (launcher.test(command) || launcher.test(basename(file))) return false;
+  try {
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const magic = Buffer.alloc(4);
+      readSync(fd, magic);
+      // ELF, Mach-O and universal Mach-O.
+      return /^(7f454c46|cffaedfe|feedfacf|cafebabe|cafebabf)$/.test(magic.toString("hex"));
+    } finally { closeSync(fd); }
+  } catch { return false; }
+}
+
+export function localTools(pi: ExtensionAPI, workspace: Workspace, cwd: string, interactive: boolean) {
+  const initial = new Set(userEntries());
+  function installed() {
+    const paths = new Map<string, string>();
+    for (const cmd of pi.getCommands()) {
+      const name = cmd.name.slice("skill:".length);
+      if (cmd.source === "skill" && cmd.name.startsWith("skill:") && cmd.sourceInfo.scope === "user" &&
+          skillName.test(name) && isAbsolute(cmd.sourceInfo.path) && cmd.sourceInfo.path.endsWith(".md"))
+        paths.set(name, cmd.sourceInfo.path);
+    }
+    return paths;
+  }
+  let enabled = new Map<string, string>();
+  let hasSkills = installed().size > 0;
+  pi.registerTool({
+    name: "local_skill_read", label: "Local skill",
+    description: "Read a user skill or its references/*.md. Never executes scripts.",
+    parameters: Type.Object({skill:Type.String(), path:Type.Optional(Type.String())}),
+    async execute(_id, {skill, path = "SKILL.md"}) {
+      const entry = enabled.get(skill);
+      if (!entry) throw Error("Unavailable user skill");
+      return text(await readGuide(entry, path));
+    },
+  });
+  if (interactive) pi.registerTool({
+    name: "local_exec", label: "Local CLI", executionMode: "sequential",
+    description: "Ask to run a local CLI by name with literal argv. Optional skill sets the working directory to that user skill. No SSH fallback.",
+    parameters: Type.Object({
+      command: Type.String(), args: Type.Array(Type.String()),
+      reason: Type.Optional(Type.String()), skill: Type.Optional(Type.String()),
+    }, {additionalProperties:false}),
+    async execute(_id, {command, args: input, reason = "", skill}, signal, _update, ctx) {
+      signal?.throwIfAborted();
+      const args = [...input];
+      if (unsafe.test(reason) || reason.length > 120 || args.length > 64 || JSON.stringify(args).length > 1024 ||
+          args.some(arg => typeof arg !== "string" || unsafe.test(arg))) throw Error("Invalid or oversized local arguments.");
+      const entry = skill === undefined ? undefined : enabled.get(skill);
+      if (skill !== undefined && !entry) throw Error("Unavailable user skill");
+      const workdir = realpathSync(entry ? dirname(entry) : homedir());
+      if (unsafe.test(workdir)) throw Error("Unsafe local working directory.");
+      const program = resolveProgram(command, cwd);
+      const remember = !entry && canRemember(command, program.file, args);
+      await authorize(ctx, workspace, {...program, args, workdir, reason, remember}, signal);
+      signal?.throwIfAborted();
+      const current = resolveProgram(command, cwd);
+      if (current.file !== program.file || current.executable !== program.executable ||
+          current.identity !== program.identity || current.path !== program.path)
+        throw Error("本机程序已变化，请重新发起请求并确认。");
+      try {
+        // Keep the PATH entry so symlink-based CLIs see their original argv[0].
+        const child = run(program.executable, args, {
+          cwd:workdir, shell:false, signal, timeout:15000, killSignal:"SIGKILL", maxBuffer:256 * 1024,
+          env:{...process.env, PATH:program.path},
+        });
+        child.child.stdin?.end();
+        const {stdout} = await child;
+        if (failed(stdout)) throw {stdout};
+        return text(stdout);
+      } catch (error) {
         signal?.throwIfAborted();
-        if (!rule.readOnly && (ctx.mode !== "tui" ||
-            !await ctx.ui.confirm("本机执行 · " + skill, JSON.stringify([rule.file, ...args]), { signal })))
-          throw Error("Local command declined. Do not retry on SSH.");
-        signal?.throwIfAborted();
-        try {
-          const child = run(rule.file, args, {
-            cwd: dirname(rule.file), shell: false, signal, timeout: 15000, maxBuffer: 256 * 1024,
-            env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_PAGER: "cat", GIT_TERMINAL_PROMPT: "0" },
-          });
-          child.child.stdin?.end();
-          return text((await child).stdout);
-        } catch {
-          signal?.throwIfAborted();
-          // Child errors can contain secrets in stderr, arguments or environment diagnostics.
-          throw Error("本机 CLI 执行失败，请在本地终端检查登录态、路径和输出大小。不要自动在远端重试。");
+        throw loginError(command, error);
+      }
+    },
+  });
+  async function prompt(skills: Skill[], online: boolean, input: string) {
+    enabled = new Map();
+    const paths = installed();
+    const candidates = new Map<string, Guide>();
+    for (const skill of skills) {
+      const filePath = paths.get(skill.name);
+      if (filePath && existsSync(filePath)) candidates.set(skill.name, {...skill, filePath});
+    }
+    async function add(path: string) {
+      const guide = await extraGuide(path);
+      if (guide && !candidates.has(guide.name)) candidates.set(guide.name, guide);
+    }
+    for (const path of userEntries()) if (!initial.has(path)) await add(path);
+    // Pi stops at the first SKILL.md. Also expose direct subskills of a
+    // user bundle, without recursively scanning projects or following links.
+    for (const bundle of [...candidates.values()]) {
+      if (bundle.disableModelInvocation || basename(bundle.filePath) !== "SKILL.md") continue;
+      const dir = dirname(bundle.filePath);
+      try {
+        for (const child of readdirSync(dir, {withFileTypes:true})) {
+          if (!child.isDirectory() || !skillName.test(child.name)) continue;
+          const path = join(dir, child.name, "SKILL.md");
+          if (existsSync(path)) await add(path);
         }
-      },
-    });
-  }
-  function prompt(available: Skill[], online: boolean, input: string) {
-    enabled.clear();
+      } catch { /* Optional bundle removed between turns. */ }
+    }
     const explicit = parseSkillBlock(input);
     const list = [];
-    for (const skill of available) {
-      const { name, description } = skill;
-      if (!skills.has(name)) continue;
-      if (skill.disableModelInvocation && (explicit?.name !== name || explicit.location !== skills.get(name))) continue;
-      const run = route(routing, name);
-      if (!online && run !== "local") continue;
-      enabled.add(name);
-      list.push({ skill: name, run, description });
+    for (const {name, description, filePath, disableModelInvocation} of candidates.values()) {
+      if (disableModelInvocation && (explicit?.name !== name || explicit.location !== filePath)) continue;
+      enabled.set(name, filePath);
+      list.push({name, description});
     }
-    const commands = rules.filter(r => enabled.has(r.skill))
-      .map(r => ({ skill: r.skill, command: basename(r.file), args: r.args }));
-    return "Read user skill instructions with local_skill_read(skill), never with SSH read. " +
-      "For local skills use only local_exec with a listed template, never remote bash. " +
-      "For workspace/remote skills run project commands only over SSH when online. " +
-      "If a tool, script or login is unavailable, stop that action. Never transfer credentials or retry on the other host.\n" +
-      JSON.stringify({ skills: list, commands });
+    hasSkills = enabled.size > 0;
+    return "Choose tools per operation. Read user guides by name with local_skill_read. " +
+      (interactive ? "Use local_exec for local CLI tasks with separate argv elements. Use skill only for bundled helpers. " :
+        "Local CLI unavailable outside the interactive terminal. ") +
+      (online ? "Use SSH tools for project files, builds and GPU work. " : "SSH offline. No project operations. ") +
+      "Never retry on the other host, forward secrets, or execute skill scripts over SSH. " +
+      "Local results enter the conversation. User skills:\n" + JSON.stringify(list);
   }
-  return { names, prompt };
+  return {
+    get names() { return [...(hasSkills ? ["local_skill_read"] : []), ...(interactive ? ["local_exec"] : [])]; },
+    prompt,
+  };
 }

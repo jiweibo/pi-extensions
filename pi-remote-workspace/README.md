@@ -1,12 +1,14 @@
-# Pi Remote Workspace 0.6.0
+# Pi Remote Workspace v0.6.001
 
 在本机运行 `pi`，用 `/ws` 切换本地和 SSH 项目。每个工作区都可以保留多份 Pi 会话。想继续最近任务用 `/ws vllm`，想只查看 vllm 的历史会话用 `/ws vllm --resume`，想在当前工作区重新开始用 `/ws --new`。
 
 ## 安装
 
+发布版本以 `v0.6.xxx` 显示，补丁号补齐三位。npm 的 version 使用对应的无前导零格式，例如 `0.6.1`。
+
 本机需要 Pi 和 OpenSSH。服务器需要 Python 3 和 Bash，无需安装 Pi 或常驻服务。扩展在 Pi 1.10.0 上测试。
 
-用 Git 确定当前 main 的提交，再用 curl 安装。四个文件全部下载成功后才会安装。若目标目录已存在，命令会停止，请先查看[更新说明](#更新和卸载)。
+用 Git 确定当前 main 的提交，再用 curl 安装。五个文件全部下载成功后才会安装。若目标目录已存在，命令会停止，请先查看[更新说明](#更新和卸载)。
 
 ```bash
 (
@@ -18,7 +20,7 @@
   mkdir -p "$HOME/.pi/agent/extensions"
   tmp=$(mktemp -d "$HOME/.pi/agent/.remote.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
-  for file in index.ts local.ts transport.ts worker.py; do
+  for file in index.ts local.ts permissions.ts transport.ts worker.py; do
     curl -fsSL "https://raw.githubusercontent.com/jiweibo/pi-extensions/$ref/pi-remote-workspace/$file" -o "$tmp/$file"
   done
   mv "$tmp" "$dir"
@@ -33,7 +35,7 @@ sh install.sh pi-remote-workspace
 
 仓库安装脚本默认保留内容不同的已有文件并停止。确认要更新当前版本时，使用 `sh install.sh --force pi-remote-workspace`。它只覆盖扩展目录中的普通文件，符号链接和其他非普通文件仍会停止安装。
 
-两种方式都会将 `index.ts`、`local.ts`、`transport.ts`、`worker.py` 放入 `~/.pi/agent/extensions/pi-remote-workspace/`。无需修改 PATH 或安装 npm 依赖。运行中的 Pi 可执行 `/reload`。
+两种方式都会将 `index.ts`、`local.ts`、`permissions.ts`、`transport.ts`、`worker.py` 放入 `~/.pi/agent/extensions/pi-remote-workspace/`。无需修改 PATH 或安装 npm 依赖。运行中的 Pi 可执行 `/reload`。
 
 ## 配置
 
@@ -109,46 +111,30 @@ ssh dev-server 'true'
 - 修复网络或登录后运行 `/ws reconnect`。它在当前会话重新加载 Pi 扩展和配置，检查 SSH 并刷新项目规则。若已有工作区名为 `reconnect`，改用 `/ws --reconnect`。
 - 配置损坏、绑定不匹配时两端工具都禁用。先核对目标，再执行 `/reload`。直接切换到另一工作区或新建会话仍会先检查 SSH。
 
-### 为本地查询授权
+### 自动发现与授权
 
-不配置时，远端会话可用 `local_skill_read` 按名称读取 Pi 已识别的用户级 Skill 说明，项目命令仍在远端执行。它只读 Skill 入口和同一目录的 `references/*.md`（含子目录，单文件上限 64 KiB），不运行附带脚本。项目级、临时 Skill 不授予本机访问权。Pi 原生 `/skill:name` 仍可显式展开指令。
+只需保留原有工作区的 `host`、`root` 和可选的 `python`。从试用过手动路由的版本升级时，请删除 `workspaces.json` 顶层的旧 `skillRouting` 配置。扩展不读取旧规则，也不会把它们转换成授权。普通工作区无须改动。
 
-下面是本地文档查询示例。将 `skillRouting` 与原有工作区放在同一层，把文件路径换成自己信任的本地 CLI 或专用包装程序的绝对路径，然后执行 `/reload`。只启用实际需要的命令。
+例如，在远端会话中输入“查一下知识库里的性能报告，再在当前项目跑测试”。模型可以按照用户 Skill 的说明在本机查文档，用 SSH 在远端跑测试。安装一个新 CLI 无须改配置、注册命令或修改扩展。
 
-```json
-{
-  "vllm": {"host": "dev-server", "root": "/workspace/vllm"},
-  "skillRouting": {
-    "default": "workspace",
-    "local": ["smartwork-*", "cooper*", "obsidian-*"],
-    "remote": ["vllm-*", "perf-*"],
-    "commands": [
-      {
-        "skill": "smartwork-doc",
-        "file": "/usr/local/bin/dws",
-        "args": ["doc", "search", "{query}"]
-      },
-      {
-        "skill": "smartwork-doc",
-        "file": "/usr/local/bin/dws",
-        "args": ["doc", "fetch", "{id}", "--app", "knowledge"]
-      }
-    ]
-  }
-}
+```mermaid
+flowchart TD
+    A["模型根据任务和 Skill 选择工具"] -->|"项目文件或构建"| B["SSH"]
+    A -->|"本机 CLI"| C["从本机 PATH 解析程序"]
+    C -->|"未找到或不安全"| D["停止并提示"]
+    C -->|"命中相同命令的有效授权"| E["在本机运行"]
+    C -->|"需要确认"| F{"查看程序、参数和目录"}
+    F -->|"同意"| E
+    F -->|"拒绝或取消"| D
 ```
 
-路由根据 Skill 名称精确匹配或使用一个 `*` 匹配任意长度的字符。顺序为 remote、local、default，默认 workspace。模型会看到每个可自动加载的 Skill 的执行位置。离线时只允许 local Skill。标记为仅手动触发的 Skill 及其命令模板只在显式调用的当前轮可用。路由用于指导模型选择工具，扩展不解析任意 Bash 的意图，也不会把远端命令改成本地执行。
+- **发现 Skill**。每轮刷新用户级 Skill，支持 `~/.pi/agent/skills/`、`~/.agents/skills/` 中新安装的标准一级入口和用户包的直接子技能。Pi 自身的斜杠菜单和自定义路径仍可用 `/reload` 刷新。模型用 `local_skill_read` 读取入口和 `references/*.md`，每个文件上限 64 KiB。
+- **执行 CLI**。模型可以请求 `local_exec`，例如 `{"command":"fixture-query","args":["lookup","42"],"reason":"查询文档"}`。程序按需从本机 PATH 的绝对目录查找，忽略项目目录。参数按数组原样传递，默认在本机用户主目录运行。调用包内辅助脚本时可传 `skill` 指定已经发现的用户 Skill 作为运行目录。发现阶段不执行程序或探测登录状态。
+- **确认命令**。默认拒绝。较长请求分页显示，终端小于 40 列或 20 行时需先放大窗口。核对程序、完整参数和目录后可以允许一次。对于原生二进制程序，还可以记住这条命令。更换工作区、主机、远端目录、程序文件或任一参数都会重新询问。脚本、常见命令解释器和指定 Skill 目录的调用只允许单次确认。非交互模式禁用本机 CLI。
+- **撤销授权**。运行 `/ws permissions`，通过授权时显示的短编号选择一条并确认撤销。若有同名工作区，请用 `/ws --permissions`。授权文件位于 Pi 用户目录的 `pi-remote-workspace/permissions/` 下，只记录目标与参数的摘要、工作区和程序信息。旧模板授权不会生效。
+- **登录失效**。在本机重新登录对应 CLI，再手动重试。扩展不会在另一端自动重放操作。普通 `bash`、文件工具和手动 `!` 始终指向远端。
 
-`local_exec` 只接受已安装、路由为 local 的用户级 Skill 和匹配的命令。例如上面的搜索对应 `{"skill":"smartwork-doc","command":"dws","args":["doc","search","GPU 性能"]}`。使用 `execFile` 直接执行，工作目录为程序所在目录，限时 15 秒，输出上限 256 KiB。每个参数独立匹配，只有以下三个完整参数可以替换。
-
-| 参数 | 可传内容 |
-| --- | --- |
-| `{id}` | 字母或数字开头，后续可包含下划线和连字符，最多 128 个字符 |
-| `{repo}` | `owner/repo`，适用于 `gh pr list --repo {repo}` |
-| `{query}` | 中英文字母或数字开头的短关键词，可含空格、点、下划线、加号和连字符，最多 128 个字符 |
-
-每条命令默认弹窗确认完整路径和参数，无交互确认时拒绝。只有你已核实可安全自动运行的只读规则才可添加 `"readOnly": true`。这是用户授予的免确认权限，扩展无法判定程序的实际副作用。配置对所有已绑定的远端项目生效，远端内容也可能诱导模型调用本地工具。不要授权通用解释器、Shell、凭证读取、任意文件访问或可执行任意代码的子命令。不要把令牌写进参数。CLI 使用本机环境，标准输出会进入会话和模型上下文，避免返回敏感内容。失败时请在本机检查登录态。
+**仅记住可信且可安全重复的命令。** 扩展不判断读写性质。相同命令也可能写入数据、运行其他程序或读取变化的文件。命令使用本机权限及环境，参数和结果可能进入会话及模型上下文，请勿传递凭证。直接启动的进程限时 15 秒，输出上限 256 KiB。
 
 ## 日常使用
 
@@ -163,6 +149,8 @@ ssh dev-server 'true'
 | 操作 | 效果 |
 | --- | --- |
 | `/ws` | 选择本地或已配置的工作区 |
+| `/ws permissions` | 查看、撤销已记住的本机命令授权 |
+| `/ws reconnect` | 在当前会话重新认证并刷新远端项目上下文 |
 | `/ws mma` | 检查 SSH 与项目目录，恢复该工作区最近的会话。首次进入时新建会话 |
 | `/ws vllm` | 切回 vllm，继续最近的对话。重复选择当前工作区时保持原会话 |
 | `/ws --new` | 在当前工作区新建会话。保留主机、目录和项目文件，旧对话单独保存 |
@@ -183,7 +171,7 @@ ssh dev-server 'true'
 ![深色和浅色主题下的连接中、已绑定和不可用状态](./docs/status.svg)
 
 - **连接中**使用警告色。切换前的检查失败或取消选择时，状态栏会恢复原工作区。
-- **已绑定**在有本地 Skill 工具时附加 `Hybrid`，用主题强调色加粗 `SSH 工作区名`，后面显示主机和远端项目根目录。窗口较窄时，Pi 从右侧截断。
+- **已绑定**在交互终端可请求本机操作时附加 `Hybrid`，用主题强调色加粗 `SSH 工作区名`，后面显示主机和远端项目根目录。窗口较窄时，Pi 从右侧截断。
 - **会话中断线**时，底栏用错误色显示原因，例如 `SSH unavailable · vllm · 网络异常`。连接恢复后自动显示原工作区。需要立即检查时，运行 `/ws vllm`（换成当前工作区名），会话和历史保持不变。
 - **启动时不可用**会显示 `SSH unavailable · vllm`，已校验的会话保留对话和本地能力。检查连接后执行 `/ws --reconnect`。
 
@@ -255,8 +243,8 @@ Pi 按本地启动目录保存历史。扩展在远程会话中记录工作区�
 
 ## 更新和卸载
 
-启用远端中断时，请在 Pi 空闲时从同一次提交一起更新 `local.ts`、`transport.ts`、`worker.py` 和 `index.ts`，再执行 `/reload`。本地和远端处理程序使用配套的输入格式，无需更改 `workspaces.json` 或在服务器上安装软件。
+启用远端中断时，请在 Pi 空闲时从同一次提交一起更新 `local.ts`、`permissions.ts`、`transport.ts`、`worker.py` 和 `index.ts`，再执行 `/reload`。本地和远端处理程序使用配套的输入格式，无需更改 `workspaces.json` 或在服务器上安装软件。
 
-从 v0.4.0 更新时，保留已有的 `workspaces.json` 和 Pi 会话。先在 Pi 中执行 `/ws local` 并退出。将 `~/.pi/agent/extensions/pi-remote-workspace/` 移到扩展目录外即完成卸载。使用仓库安装脚本更新时，执行 `sh install.sh --force pi-remote-workspace` 覆盖四个扩展文件。卸载或禁用扩展后，Pi 不会识别远程绑定，请勿在这种状态下续用远程会话执行命令。
+从 v0.4.0 更新时，保留已有的 `workspaces.json` 和 Pi 会话。先在 Pi 中执行 `/ws local` 并退出。将 `~/.pi/agent/extensions/pi-remote-workspace/` 移到扩展目录外即完成卸载。使用仓库安装脚本更新时，执行 `sh install.sh --force pi-remote-workspace` 覆盖五个扩展文件。卸载或禁用扩展后，Pi 不会识别远程绑定，请勿在这种状态下续用远程会话执行命令。
 
 [测试说明](./TESTING.md) · [配置示例](./workspaces.example.json) · [Pi 官方 SSH 示例](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/examples/extensions/ssh.ts) · [返回扩展列表](../README.md)
