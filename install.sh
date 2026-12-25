@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 dest="${HOME:?HOME is not set}/.pi/agent/extensions"
 force=0
 usage() {
-    echo "Usage: sh install.sh [--force] [pi-exit] [pi-recall] [pi-remote-workspace] [pi-obsidian] [pi-btw]" >&2
+    echo "Usage: sh install.sh [--force] [pi-exit] [pi-recall] [pi-remote-workspace] [pi-obsidian]" >&2
 }
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -17,18 +17,18 @@ while [ "$#" -gt 0 ]; do
         *) break ;;
     esac
 done
-if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace pi-obsidian pi-btw; fi
+if [ "$#" -eq 0 ]; then set -- pi-exit pi-recall pi-remote-workspace pi-obsidian; fi
 
 files() {
     case "$1" in
         pi-remote-workspace) echo "permissions.ts local.ts transport.ts worker.py index.ts" ;;
-        pi-exit|pi-recall|pi-obsidian|pi-btw) echo "index.ts" ;;
+        pi-exit|pi-recall|pi-obsidian) echo "index.ts" ;;
     esac
 }
 
 for name do
     case "$name" in
-        pi-exit|pi-recall|pi-remote-workspace|pi-obsidian|pi-btw) ;;
+        pi-exit|pi-recall|pi-remote-workspace|pi-obsidian) ;;
         *) usage; exit 2 ;;
     esac
     dir="$dest/$name"
