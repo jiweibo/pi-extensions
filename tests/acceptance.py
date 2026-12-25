@@ -197,14 +197,22 @@ def execute(root, bootstrap, info, profile="full"):
         info["pexpect"], info["asyncssh"] = probe.stdout.split()
     if not shutil.which("ssh", path=env["PATH"]):
         blocker = "missing OpenSSH client"
-    mux = tmux_blocker(env)
-    # Unit checks above finish before the timing-sensitive interactive cases.
+    yield from interactive(root, env, python, blocker, tmux_blocker(env))
+
+
+def interactive(root, env, python, blocker, mux):
+    # Start the long SSH suites together so tmux does not wait behind short cases.
+    # Each scenario has its own HOME, loopback ports and tmux socket.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = [pool.submit(run_case, root, env, python, suite, mode,
-                            blocker or (mux if mode == "tmux" else ""))
-                for mode in MODES for suite in STAGES]
-        for job in jobs:
-            yield job.result()
+        jobs = {
+            (mode, suite): pool.submit(run_case, root, env, python, suite, mode,
+                                      blocker or (mux if mode == "tmux" else ""))
+            for suite in STAGES for mode in MODES
+        }
+        # Preserve the original terminal-major report order.
+        for mode in MODES:
+            for suite in STAGES:
+                yield jobs[mode, suite].result()
 
 
 def main():

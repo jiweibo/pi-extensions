@@ -172,7 +172,7 @@ class Gate(unittest.TestCase):
                     self.assertEqual(json.loads(report.read_text())["status"], status)
                     result = "success" if rc == 0 else "failure"
                     if profile == "quick":
-                        ok = self.check("full", result, "success" if not rc else "skipped")
+                        ok = self.check("full", result, "success")
                     else:
                         ok = self.check("full", "success", result)
                     self.assertEqual(ok, status == "PASS")
@@ -203,9 +203,9 @@ class Gate(unittest.TestCase):
             "LINUX": "${{ needs.linux-quick.result }}", "MACOS": "${{ needs.macos-full.result }}",
             "PROFILE": "${{ inputs.profile }}",
         })
-        self.assertCountEqual(JOBS["macos-full"]["needs"], ["scope", "linux-quick"])
-        self.assertIn("needs.scope.outputs.mode == 'full'", JOBS["macos-full"]["if"])
-        self.assertIn("needs.linux-quick.result == 'success'", JOBS["macos-full"]["if"])
+        # Both platforms can start as soon as scope succeeds. Only full schedules macOS.
+        self.assertEqual(JOBS["macos-full"]["needs"], "scope")
+        self.assertEqual(JOBS["macos-full"]["if"], "${{ needs.scope.outputs.mode == 'full' }}")
         for job in JOBS.values():
             self.assertNotIn("continue-on-error", job)
             for step in job["steps"]:

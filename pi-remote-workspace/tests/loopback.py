@@ -18,6 +18,9 @@ import time
 import pexpect
 
 HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE.parent/"tests"))
+from terminal import wait_for_redraw
+
 SEEN = []
 CALLS = [
     ("write", {"path": "pi-generated.txt", "content": "origin\n"}),
@@ -157,21 +160,16 @@ export default function(pi) {
                                    *args], env=env, cwd=str(local),
                              encoding="utf-8", codec_errors="replace", timeout=18, dimensions=(36, 140))
 
-    def settle(seconds):
-        # Keep draining the small macOS PTY while Pi redraws. TIMEOUT retains
-        # the unmatched bytes for the next assertion, including split frames.
-        p.expect(pexpect.TIMEOUT, timeout=seconds)
-
     def send(text):
         p.send(text)
-        settle(.25)
+        wait_for_redraw(p, .25)
         p.send("\r")
 
     def expect(text):
         p.expect_exact(text)
         previous = p.before
         print("OK", text, flush=True)
-        settle(.45)
+        wait_for_redraw(p, .45)
         return previous
 
     def expect_workspace(name, narrow=False, timeout=18):
@@ -184,7 +182,7 @@ export default function(pi) {
         if hasattr(p, "visible"):
             p.visible(f"SSH {name} · {host}")
         print("OK", theme, "SSH", name, host, "24 cols" if narrow else "140 cols", flush=True)
-        settle(.45)
+        wait_for_redraw(p, .45)
 
     def verify(*included, absent):
         messages = str(SEEN[-1]["messages"])
@@ -209,10 +207,10 @@ export default function(pi) {
             return not proc.stdout.strip().startswith("Z")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and (running(leader) or running(child)):
-            settle(.05)
+            p.expect(pexpect.TIMEOUT, timeout=.05)
         assert not running(leader) and not running(child), f"{source}: live process after Esc"
         assert (b/f"{source}.term").read_text().strip() == "TERM"
-        settle(.4)
+        wait_for_redraw(p, .4)
         send(f'!echo AFTER_{source}_$(basename "$PWD")')
         previous = expect(f"AFTER_{source}_remote B")
         assert "SSH unavailable" not in previous
@@ -242,9 +240,9 @@ export default function(pi) {
         p.send("@dem")
         expect("demo.txt")
         p.send("\x1b")
-        settle(.35)
+        wait_for_redraw(p, .35)
         p.send("\x15")
-        settle(.35)
+        wait_for_redraw(p, .35)
         send("remember PROJECT_A")
         expect("SYNTHETIC_REPLY_6")
         verify("RULE_REMOTE_A", "NOTES_A_ORIGINAL", "remember PROJECT_A", str(a),
@@ -391,7 +389,7 @@ export default function(pi) {
         expect("SSH unavailable · b")
         send("!touch forbidden")
         expect("Fix the connection/config")
-        settle(.4)
+        p.expect(pexpect.TIMEOUT, timeout=.4)
         assert not any((folder/"forbidden").exists() for folder in (a, b, local))
         target.write_text(json.dumps(config))
         (b/"MEMORY.md").unlink()
@@ -418,7 +416,7 @@ export default function(pi) {
         send("look up synthetic docs offline")
         expect("允许本次")
         p.send("j")  # Move from deny to allow once.
-        settle(.25)
+        wait_for_redraw(p, .25)
         p.send("\r")
         expect("SYNTHETIC_REPLY_19")
         assert {t["function"]["name"] for t in SEEN[16]["tools"]} == {"local_skill_read", "local_exec"}

@@ -16,6 +16,9 @@ import time
 import pexpect
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT/"tests"))
+from terminal import wait_for_redraw
+
 GUIDE = "---\nname: obsidian-markdown\ndescription: Offline test\n---\n# Obsidian Flavored Markdown Skill\nTEST_GUIDE"
 REPLIES = ["LOCAL_ANSWER", "REMOTE_ANSWER", "# Experiment\n\n> [!summary] SUMMARY_RESULT\n\n[[GDN]]",
            "CONTEXT_INTACT", "IGNORE_CANCELLED", "IGNORE_TRUNCATED"]
@@ -94,19 +97,14 @@ export default function(pi) {
                       env=env, cwd=str(local), encoding="utf-8", codec_errors="replace",
                       timeout=18, dimensions=(36, 152))
 
-    def settle(seconds):
-        # Keep draining the small macOS PTY while Pi redraws. TIMEOUT retains
-        # the unmatched bytes for the next assertion, including split frames.
-        p.expect(pexpect.TIMEOUT, timeout=seconds)
-
     def send(text, result=None):
         p.send(text)
-        settle(.2)
+        wait_for_redraw(p, .2)
         p.send("\r")
         if result:
             p.expect_exact(result)
             print("OK", result, flush=True)
-            settle(.35)
+            wait_for_redraw(p, .35)
 
     def confirm_default(command, saved):
         before = set(vault.rglob("*.md"))
@@ -114,17 +112,17 @@ export default function(pi) {
         assert set(vault.rglob("*.md")) == before
         p.send("\r")
         p.expect_exact(saved)
-        settle(.35)
+        wait_for_redraw(p, .35)
         assert len(set(vault.rglob("*.md")) - before) == 1
 
     try:
         p.expect_exact("TEST_READY")
-        settle(.4)
+        wait_for_redraw(p, .4)
         send("/obsidian", "当前分支没有可保存")
         send("LOCAL_QUESTION", "LOCAL_ANSWER")
         send("/obsidian", "未匹配到其他目录")
         p.send("\x1b")
-        settle(.45)
+        p.expect(pexpect.TIMEOUT, timeout=.45)
         assert not list(vault.iterdir())
         confirm_default("/obsidian First", "已保存 Pi/local/First.md")
         assert "LOCAL_ANSWER" in (vault/"Pi/local/First.md").read_text()
@@ -147,7 +145,7 @@ export default function(pi) {
         before = set(vault.rglob("*.md"))
         send("/obsidian --log Cancelled", "未匹配到其他目录")
         p.send("\x1b")
-        settle(.45)
+        p.expect(pexpect.TIMEOUT, timeout=.45)
         assert set(vault.rglob("*.md")) == before and len(SEEN) == 2
         (home/"cli-calls").write_text("")
         confirm_default("/obsidian --log Chat", "Chat.md")
@@ -175,7 +173,7 @@ export default function(pi) {
         send("/obsidian GDN", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
         p.send("\x1b")
-        settle(.45)
+        p.expect(pexpect.TIMEOUT, timeout=.45)
         assert set(vault.rglob("*.md")) == before and len(SEEN) == 2
         send("/obsidian --auto GDN", "选择归档目录")
         p.expect_exact("PrivateSubjects/Serving")
@@ -189,7 +187,7 @@ export default function(pi) {
         assert not list(vault.rglob("Experiment.md"))
         p.send("\r")
         p.expect_exact("Experiment.md")
-        settle(.35)
+        wait_for_redraw(p, .35)
         note = (topics/"Experiment.md").read_text()
         assert "> [!summary] SUMMARY_RESULT" in note and "[[GDN]]" in note
         req = SEEN[2]
@@ -214,12 +212,12 @@ export default function(pi) {
         send("/obsidian --summary Cancel")
         deadline = time.monotonic() + 6
         while not PAUSE.is_set() and time.monotonic() < deadline:
-            settle(.05)
+            p.expect(pexpect.TIMEOUT, timeout=.05)
         assert PAUSE.is_set()
         p.send("\x1b")
-        settle(.45)
+        p.expect(pexpect.TIMEOUT, timeout=.45)
         RELEASE.set()
-        settle(.4)
+        p.expect(pexpect.TIMEOUT, timeout=.4)
         send("/obsidian --summary Cut", "总结失败或内容不完整")
         assert set(vault.rglob("*.md")) == before and len(SEEN) == 6
         send("/quit")

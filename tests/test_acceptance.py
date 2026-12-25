@@ -28,6 +28,20 @@ class Harness(unittest.TestCase):
             self.assertEqual(row["status"], "SKIP")
             self.assertEqual(set(row["stages"].values()), {"SKIP"})
 
+    def test_long_cases_start_first_without_changing_report_order_or_skip_rules(self):
+        with patch("acceptance.ThreadPoolExecutor") as executor:
+            submit = executor.return_value.__enter__.return_value.submit
+            submit.side_effect = lambda fn, root, env, python, suite, mode, blocker: Mock(
+                result=Mock(return_value=(mode + "/" + suite, blocker)))
+            rows = list(suite.interactive(None, {}, "python", "", "no tmux"))
+            executor.assert_called_once_with(max_workers=3)
+            self.assertEqual([item.args[4:6] for item in submit.call_args_list],
+                             [(name, mode) for name in ("remote-workspace", "obsidian")
+                              for mode in ("pty", "fullscreen", "tmux")])
+            expected = suite.expected_cases("full")[len(suite.expected_cases("quick")):]
+            self.assertEqual(rows, [(case, "no tmux" if case.startswith("tmux/") else "")
+                                    for case in expected])
+
     def test_environment_is_allowlisted(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {
                 "SSH_AUTH_SOCK": "synthetic", "OBSIDIAN_CLI": "synthetic",
