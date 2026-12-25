@@ -14,6 +14,16 @@ npm test
 
 单元测试用临时可执行文件代替 SSH 客户端，运行实际 Pi 工具和 Python 处理程序。覆盖配置、文件边界、冲突写入、超时、取消、远端补全、会话绑定、切换期间的工具保护和重复安装。另检查 `--new` 参数和补全、主机或目录变更、规则文件优先级、记忆文件的 UTF-8 字节上限、无效编码和越界符号链接。不会读取个人 SSH 配置或访问远端。
 
+### 本地 Skill 与离线恢复
+
+离线测试以临时 Skill、模拟 CLI 和模拟 SSH 验证路由优先级、配置拒绝、引用越界、参数注入、确认与取消、错误脱敏、断线停用项目工具、原会话重连和不跨主机重试。
+
+```bash
+node --test --test-name-pattern='routing|automatic skill|local CLI|cancelled SSH password|offline picker|remote file tools|active workspace|changed binding|manual skills|invalid project policy' tests/workspace.test.mjs
+```
+
+完整验收在普通终端、全屏和 tmux 使用实际 Pi 和临时回环 SSH。移走测试主机密钥记录后重载，会话只向模拟模型提供两个本地工具。模型读取合成 Skill 并调用模拟查询。恢复密钥记录后运行 `/ws reconnect`，检查会话消息、规则和六个工具。该步骤记为 `hybrid`。
+
 ### 工作区配置报错
 
 `npm test` 用临时配置验证文件名误写、文件缺失、目录误用、空文件、JSON 语法、工作区名、未知字段和多个字段同时出错。检查行列从 1 开始，提示包含实际配置路径，不回显字段值、解析器原文或终端控制字符。

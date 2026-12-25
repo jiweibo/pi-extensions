@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT/"pi-remote-workspace"
 STAGES = {
     "remote-workspace": ["workspace", "sessions", "host-key", "idle-recovery", "reload",
-                         "esc-manual", "esc-model", "exit"],
+                         "esc-manual", "esc-model", "hybrid", "exit"],
     "obsidian": ["local-log", "remote-log", "summary-privacy-exit"],
 }
 MODES = ("pty", "fullscreen", "tmux")
@@ -145,7 +145,7 @@ def unit(root, env, suite, test):
     folder = root/f"pi-{suite}"
     (folder/"tests").mkdir(parents=True)
     for name in ["index.ts", f"tests/{test}.test.mjs"] + (
-            ["transport.ts", "worker.py", "tsconfig.json"] if suite == "remote-workspace" else []):
+            ["local.ts", "transport.ts", "worker.py", "tsconfig.json"] if suite == "remote-workspace" else []):
         shutil.copyfile(ROOT/f"pi-{suite}"/name, folder/name)
     (folder/"package.json").write_text('{"type":"module","private":true}')
     check = ["tsc", "--noEmit"]
