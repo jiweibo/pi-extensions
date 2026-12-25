@@ -22,7 +22,7 @@ Linux 和 macOS 三个 Job，无需 checkout、安装依赖或读取令牌。
 
 | 触发场景 | Linux quick | macOS ARM64 full | 汇总结论 |
 | --- | --- | --- | --- |
-| 代码、混合变更、空差异 | 必须成功 | Linux 成功后必须成功 | 两端成功才通过 |
+| 代码、混合变更、空差异 | 必须成功 | 必须成功，与 Linux 并行 | 两端成功才通过 |
 | 纯文档 PR | 跳过 | 跳过 | 分类成功且两端均为 skipped 才通过 |
 | 分类出错、结果缺失或计划外跳过 | 视执行进度而定 | 视执行进度而定 | 拒绝 |
 | 手动 quick | 必须成功 | 跳过 | 仅产生 Pi workflow_dispatch quick summary |
@@ -43,7 +43,7 @@ Linux 和 macOS 三个 Job，无需 checkout、安装依赖或读取令牌。
 有意未选中的六组场景不是 SKIP。完整模式保持原有默认语义。JSON 新增
 `environment.profile` 和 `environment.expected_cases`；缺失/重复/意外的检查组均判 FAIL。
 任一 FAIL 或 SKIP 均返回非零，CI 不使用 continue-on-error，不会把环境不足当作成功。
-如果 Linux 失败、手动选择 quick、或运行被取消，macOS Job 未运行不等于完整验收通过。
+完整验收要求两端都成功。即使 Linux 失败，已启动的 macOS 也会继续执行并独立报告结果，可能增加失败运行的用量。
 
 每次验收正常结束（含测试失败、依赖缺失和 SKIP）均生成独立 JSON。
 Actions 以 run ID 和 attempt 区分 artifact，保留 14 天；在失败后亦尝试上传，
@@ -52,7 +52,8 @@ Actions 以 run ID 和 attempt 区分 artifact，保留 14 天；在失败后亦
 （PR 默认是 GitHub 测试合并提交），并记录系统、架构与依赖版本。
 
 同一事件、ref 和手动 profile 的新运行会取消旧运行。手动 quick 与 full 互不取消。
-Linux 先行，macOS 按需安装 tmux。Linux 和 macOS 的验收时限分别为 15 分钟和 30 分钟。
+分类通过后，full 同时申请 Linux 和 macOS runner，各自的排队时间取决于平台容量。
+macOS 按需安装 tmux。Linux 和 macOS 的验收时限分别为 15 分钟和 30 分钟。
 不启用共享依赖缓存，避免污染隔离的 HOME；依赖安装用锁文件和固定版本，runner 使用最小权限，
 第三方 Actions 固定提交，checkout 不持久化认证信息。测试不执行任何真实 SSH 登录或笔记读取。
 
@@ -90,6 +91,13 @@ python3 -I tests/acceptance.py --profile full --setup --report pi-full.json
 
 已有锁定的 Node 开发依赖时，quick 可省略 `--setup` 离线运行（不要求任何额外 Python 包）。
 退出码与原完整模式一致。请为每次运行使用新的报告文件名。
+
+## 交互测试调度
+
+full 完成类型检查和单测后，先提交耗时较长的三种 Remote Workspace 场景，再提交 Obsidian 场景。
+最多同时运行三个场景，每个场景使用独立的临时目录和回环端口，报告仍按终端类型排列。
+输入和匹配后的重绘等待在连续 80 毫秒无新输出时提前结束，持续输出时保留原等待上限。
+测试仍按具体提示、文件和进程状态判定结果。SSH 恢复超时、Esc 清理时限和取消后检查写入的观察窗口不变。
 
 ## 报告判读
 

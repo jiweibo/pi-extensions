@@ -8,6 +8,18 @@ import time
 import pexpect
 
 
+def wait_for_redraw(child, limit):
+    """Drain a redraw without consuming matches needed by the next assertion."""
+    deadline = time.monotonic() + limit
+    while (remaining := deadline - time.monotonic()) > 0:
+        size = len(child.buffer)
+        # TIMEOUT preserves even partial matches. Return on one quiet interval;
+        # a continuous spinner must not extend the original pacing budget.
+        child.expect(pexpect.TIMEOUT, timeout=min(.08, remaining))
+        if len(child.buffer) == size:
+            break
+
+
 class Pane(pexpect.spawn):
     def __init__(self, binary, args, *, env, cwd, dimensions, **options):
         self.work = Path(cwd).parent
