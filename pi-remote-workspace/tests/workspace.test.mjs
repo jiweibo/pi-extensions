@@ -1,6 +1,6 @@
 import { test, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
+import { readdirSync, mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -18,7 +18,12 @@ const tmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-workspace-")));
 const file = join(tmp, "workspaces.json");
 const root = join(tmp, "代码 $(touch INJECTED) ' odd");
 const old = { ...process.env };
-Object.assign(process.env, { HOME: tmp, PATH: tmp + ":" + process.env.PATH, PI_CODING_AGENT_DIR: tmp });
+// Isolate command discovery even if the runner has real CLIs on PATH.
+for (const name of ["bash","sh","sleep","touch","head","ps","cat","dirname","cmp","cp","mkdir","rm","chmod","python3","python"]) {
+  const exe = old.PATH.split(":").map(dir => join(dir,name)).find(path => existsSync(path));
+  if (exe) symlinkSync(exe,join(tmp,name));
+}
+Object.assign(process.env, { HOME: tmp, PATH: tmp, PI_CODING_AGENT_DIR: tmp });
 after(() => {
   for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];
   Object.assign(process.env, old);
@@ -741,9 +746,9 @@ test("--new never silently changes targets or falls back to local after a failed
 });
 test("project notes are distinct from instructions and refreshed only on session start", async () => {
   const memory = join(root, "MEMORY.md");
-  const prompt = s => {
+  const prompt = async s => {
     const event = { systemPromptOptions: { sections: {}, contextFiles: [{path:"local"}] } };
-    s.events.before_agent_start(event);
+    await s.events.before_agent_start(event);
     return event.systemPromptOptions;
   };
   try {
@@ -752,16 +757,16 @@ test("project notes are distinct from instructions and refreshed only on session
     await s.start();
     const before = readFileSync(join(tmp, "requests"), "utf8");
     writeFileSync(memory, "changed on remote");
-    assert.match(prompt(s).sections.remote_memory, /cached project notes/);
-    assert.doesNotMatch(prompt(s).sections.remote_memory, /changed on remote/);
+    assert.match((await prompt(s)).sections.remote_memory, /cached project notes/);
+    assert.doesNotMatch((await prompt(s)).sections.remote_memory, /changed on remote/);
     assert.equal(readFileSync(join(tmp, "requests"), "utf8"), before);
     const next = instance([saved(a)]);
     await next.start();
-    assert.match(prompt(next).sections.remote_memory, /changed on remote/);
+    assert.match((await prompt(next)).sections.remote_memory, /changed on remote/);
     writeFileSync(memory, "x".repeat(16385));
     const large = instance([saved(a)]);
     await large.start();
-    assert.equal(prompt(large).sections.remote_memory, undefined);
+    assert.equal((await prompt(large)).sections.remote_memory, undefined);
     assert.match(large.notices[0], /Skipped MEMORY.md/);
     assert.ok(large.events.user_bash().operations);
   } finally { rmSync(memory, {force:true}); }
@@ -791,7 +796,7 @@ test("restore replaces the system cwd, local context and tools with remote equiv
   assert.deepEqual(s.active, [["read","write","edit","bash"]]);
   assert.deepEqual(Object.keys(s.tools).sort(), ["bash","edit","read","write"]);
   const event = { systemPromptOptions:{sections:{},contextFiles:[{path:"local"}]} };
-  s.events.before_agent_start(event);
+  await s.events.before_agent_start(event);
   assert.equal(event.systemPromptOptions.cwd,root);
   assert.deepEqual(event.systemPromptOptions.contextFiles,[{path:join(root,"AGENTS.md"),content:"A_RULE"}]);
 });
@@ -1061,7 +1066,7 @@ test("standalone native install is repeatable, supports explicit overwrite and g
     {env:{HOME:home, PATH:process.env.PATH},stdio:"pipe"});
   install("pi-remote-workspace");
   install("pi-remote-workspace");
-  for (const file of ["index.ts","local.ts","transport.ts","worker.py"])
+  for (const file of ["index.ts","capabilities.ts","permissions.ts","local.ts","transport.ts","worker.py"])
     assert.deepEqual(readFileSync(join(dir,file)), readFileSync(file));
   assert.ok(!existsSync(join(home,".local")));
   assert.ok(!existsSync(join(home,".pi/agent/extensions/pi-exit")));
@@ -1072,19 +1077,10 @@ test("standalone native install is repeatable, supports explicit overwrite and g
   assert.ok(!existsSync(join(dir,"index.ts")));
   assert.ok(!existsSync(join(home,".pi/agent/extensions/pi-exit")));
   install("--force", "pi-remote-workspace");
-  for (const file of ["index.ts","local.ts","transport.ts","worker.py"])
+  for (const file of ["index.ts","capabilities.ts","permissions.ts","local.ts","transport.ts","worker.py"])
     assert.deepEqual(readFileSync(join(dir,file)), readFileSync(file));
 });
 
-const cli = join(tmp, "mock-docs");
-const skillRouting = {
-  default: "workspace", local: ["docs-*"], remote: ["*-gpu"],
-  commands: [
-    { skill: "docs-query", file: cli, args: ["search", "{query}"], readOnly: true },
-    { skill: "docs-query", file: cli, args: ["save", "{id}"] },
-    { skill: "docs-query", file: cli, args: ["list", "{repo}"], readOnly: true },
-  ],
-};
 const skillDir = join(tmp, "skills", "docs-query");
 const guide = join(skillDir, "SKILL.md");
 mkdirSync(join(skillDir,"references"), {recursive:true});
@@ -1093,94 +1089,205 @@ writeFileSync(join(skillDir,"references","api.md"), "Local reference");
 symlinkSync(file, join(skillDir,"references","escape.md"));
 writeFileSync(join(skillDir, ".env"), "synthetic");
 symlinkSync(join(skillDir, ".env"), join(skillDir, "references", "inside.md"));
-writeExe("mock-docs", 'echo "$1" >> "$HOME/local-log"\n' +
-  'if [[ "$2" == error ]]; then echo PRIVATE_DIAGNOSTIC >&2; exit 1; fi\n' +
-  'printf "%s|%s|%s" "$PWD" "$1" "$2"\n');
+const grantDir = join(tmp,"pi-remote-workspace","permissions");
+const list = ["pr","list","--repo","owner/repo"];
+const view = ["pr","view","42","--repo","owner/repo"];
+const create = ["pr","create","--repo","owner/repo","--base","main","--head","feat/docs","--title","报告","--body","Test"];
+const fixture = 'echo "$1" >> "$HOME/local-log"\nprintf "%s" "$*"\n';
 
 function hybrid(t, target = a) {
-  writeFileSync(file, JSON.stringify({...projects, skillRouting}));
-  t.after(() => writeFileSync(file, JSON.stringify(projects)));
   const s = instance([saved(target)]);
-  s.ctx.skills = ["docs-query","docs-gpu","generic","project"].map(name => ({
-    name: "skill:" + name, source:"skill", sourceInfo: {path:guide, scope:name === "project" ? "project" : "user"},
+  s.ctx.cwd = join(tmp,"checkout");
+  s.ctx.skills = ["docs-query","generic","project"].map(name => ({
+    name:"skill:" + name, source:"skill", sourceInfo:{path:guide, scope:name === "project" ? "project" : "user"},
   }));
-  s.prompt = (prompt = "") => {
-    const options = { sections: {}, contextFiles:[{path:"local"}],
+  s.prompt = async (prompt = "") => {
+    const options = { sections:{}, contextFiles:[{path:"local"}],
       skills:s.ctx.skills.map(c => ({name:c.name.slice(6), description:"test", disableModelInvocation:c.manual})) };
-    s.events.before_agent_start({systemPromptOptions:options, messageType:"user", prompt});
+    await s.events.before_agent_start({systemPromptOptions:options, messageType:"user", prompt});
     return options;
   };
-  s.exec = (args, overrides={}, signal) => s.tools.local_exec.execute("test",
-    {skill:"docs-query",command:"mock-docs",args,...overrides},signal,undefined,s.ctx);
+  s.exec = (args, command="gh", signal) => s.tools.local_exec.execute("test",{command,args},signal,undefined,s.ctx);
+  s.read = (skill,path) => s.tools.local_skill_read.execute("read",{skill,path});
+  if (!existsSync(join(tmp,"gh"))) writeExe("gh",fixture);
+  t.after(() => {
+    for (const name of ["gh","mcporter","skillshare","obsidian","dws","local-log","pi-remote-workspace"])
+      rmSync(join(tmp,name),{recursive:true,force:true});
+  });
   return s;
 }
 
-test("routing is separate from SSH targets and invalid permissions fail before connecting", async () => {
-  for (const invalid of [null, [], {default:"auto"}, {local:["**"]}, {remote:"gpu"},
-    {local:["a*b*"]}, {commands:[null]}, {commands:skillRouting.commands},
-    ...[{file:"relative"}, {args:["{any}"]}, {readOnly:"true"}, {shell:true}, {skill:"docs-gpu"}]
-      .map(change => ({...skillRouting,commands:[{...skillRouting.commands[0], ...change}]}))])
-    await checkInvalidConfig(JSON.stringify({...projects, skillRouting:invalid}), /skillRouting/);
-  await checkInvalidConfig('{"skillRouting":{"local":[],"local":["docs-*"]}}', /重复/);
-  try {
-    writeFileSync(file, JSON.stringify({skillRouting:projects.A}));
-    assert.deepEqual(loadConfig(file), {skillRouting:projects.A});
-  } finally { writeFileSync(file, JSON.stringify(projects)); }
-});
-
-test("automatic skill routes, user-only guides and reference containment", async t => {
-  const s = hybrid(t);
-  await s.start();
+test("flat workspaces remain valid, removed routing cannot authorize programs", async () => {
+  await checkInvalidConfig(JSON.stringify({...projects, skillRouting:{local:["*"], commands:[]}}), /skillRouting/);
   assert.deepEqual(loadConfig(file), projects);
-  assert.deepEqual(s.active.at(-1), ["read","write","edit","bash","local_skill_read","local_exec"]);
-  assert.match(stripTerminalSequences(s.status.at(-1)), /Hybrid/);
-  const options = s.prompt();
-  assert.deepEqual(options.skills, []);
-  assert.match(options.sections.skills, /"docs-query","run":"local"/);
-  assert.match(options.sections.skills, /"docs-gpu","run":"remote"/);
-  assert.match(options.sections.skills, /"generic","run":"workspace"/);
-  assert.ok(!options.sections.skills.includes(guide));
-  const before = requestCount();
-  const read = (path,skill="docs-query") => s.tools.local_skill_read.execute("test", {skill,path});
-  assert.equal((await read()).content[0].text, "Local guide");
-  assert.equal((await read("references/api.md")).content[0].text, "Local reference");
-  for (const path of [file,"../SKILL.md","references/escape.md","references/inside.md","references/../SKILL.md","scripts/run.sh",".env"])
-    await assert.rejects(read(path));
-  await assert.rejects(read(undefined,"project"));
-  assert.equal(requestCount(), before);
 });
 
-test("local CLI matches argv, checks approval, supports cancellation and never retries over SSH", async t => {
+test("mixed operations, user guides, manual invocation and reference boundaries", async t => {
   const s = hybrid(t);
   await s.start();
+  const options = await s.prompt();
+  assert.deepEqual(s.active.at(-1), ["read","write","edit","bash","local_skill_read","local_exec"]);
+  assert.match(stripTerminalSequences(s.status.at(-1)),/Hybrid/);
+  assert.match(options.sections.skills,/docs-query/);
+  assert.match(options.sections.skills,/"gh"/);
+  assert.doesNotMatch(options.sections.skills,/"project"|"mcporter"/);
+  assert.deepEqual(options.skills,[]);
+  assert.ok(!options.sections.skills.includes(guide));
+  assert.equal((await s.read("docs-query")).content[0].text,"Local guide");
+  assert.equal((await s.read("docs-query","references/api.md")).content[0].text,"Local reference");
+  for (const path of [file,"../SKILL.md","references/escape.md","references/inside.md","references/../SKILL.md","scripts/run.sh",".env"])
+    await assert.rejects(s.read("docs-query",path));
+  await assert.rejects(s.read("project"));
+  s.ctx.skills[0].manual = true;
+  assert.doesNotMatch((await s.prompt()).sections.skills,/docs-query/);
+  await assert.rejects(s.read("docs-query"));
+  await s.prompt(`<skill name="docs-query" location="${guide}">\nLocal guide\n</skill>`);
+  assert.equal((await s.read("docs-query")).content[0].text,"Local guide");
   const before = requestCount();
-  s.prompt();
-  const search = ["search","推理 GPU"];
-  assert.equal((await s.exec(search)).content[0].text, tmp+"|search|推理 GPU");
-  for (const args of [["search"], ["list","-option/repo"], ["list","owner/-option"], ["search","--help"], ["search","$(id)"], ["search","query","--token"],
-      ["save","../x"], ["exec","id"], ["search","a\nb"]]) await assert.rejects(s.exec(args), /not allowed/);
-  for (const overrides of [{skill:"docs-gpu"}, {command:"bash"}, {command:cli}])
-    await assert.rejects(s.exec(search,overrides), /not allowed/);
-  await assert.rejects(s.exec(search,{},AbortSignal.abort()), /abort/i);
-  s.ctx.ui.confirm = async () => false;
-  await assert.rejects(s.exec(["save","123"]), /declined/);
-  assert.equal(readFileSync(join(tmp,"local-log"),"utf8"), "search\n");
-  assert.match((await s.exec(["list","owner/repo"])).content[0].text, /owner\/repo/);
-  s.ctx.ui.confirm = async (_,argv) => JSON.parse(argv).join(" ") === cli + " save 123";
-  assert.match((await s.exec(["save","123"])).content[0].text, /save\|123/);
-  s.ctx.mode = "rpc";
-  await assert.rejects(s.exec(["save","123"]), /declined/);
-  await assert.rejects(s.exec(["search","error"]), e => !e.message.includes("PRIVATE_DIAGNOSTIC"));
-  assert.equal(requestCount(), before);
+  assert.equal((await s.exec(list)).content[0].text,list.join(" "));
+  assert.equal(requestCount(),before);
+  assert.equal((await s.tools.bash.execute("pwd",{command:"pwd"})).content[0].text.trim(),root);
+  await s.prompt();
+  await assert.rejects(s.read("docs-query"));
 });
 
-test("cancelled SSH password restores history and local skills only, then reconnects in place", async t => {
+test("remembered reads are scoped to workspace, operation and exact program, and revocable", async t => {
+  const s = hybrid(t);
+  await s.start();
+  await s.prompt();
+  let prompts = 0;
+  s.ctx.ui.select = async (title,choices) => {
+    prompts++;
+    assert.match(title,/gh pr view/);
+    assert.match(title,/owner\/repo/);
+    assert.match(choices[1],/始终允许/);
+    return choices[1];
+  };
+  await s.exec(view);
+  await s.exec(["pr","view","99","--repo","other/test"]);
+  assert.equal(prompts,1);
+  s.ctx.mode = "rpc";
+  await assert.rejects(s.exec(view),/交互终端/);
+  s.ctx.mode = "tui";
+  const path = join(grantDir,readdirSync(grantDir)[0]);
+  assert.equal(statSync(path).mode & 0o777,0o600);
+  assert.ok(!readFileSync(path,"utf8").includes("owner/repo"));
+  const next = hybrid(t);
+  await next.start();
+  await next.prompt();
+  next.ctx.ui.select = async () => undefined;
+  await next.exec(view);
+  await assert.rejects(next.exec(list),/declined/);
+  const other = hybrid(t,b);
+  await other.start();
+  await other.prompt();
+  other.ctx.ui.select = async () => undefined;
+  await assert.rejects(other.exec(view),/declined/);
+  const manager = instance();
+  manager.ctx.ui.confirm = async () => true;
+  await manager.ws("permissions");
+  assert.match(manager.notices.at(-1),/已撤销/);
+  assert.ok(!existsSync(path));
+  await assert.rejects(next.exec(view),/declined/);
+  await s.exec(view);
+  writeExe("gh",fixture+"# replaced\n");
+  await assert.rejects(next.exec(view),/程序已变化/);
+  await next.prompt();
+  await assert.rejects(next.exec(view),/declined/);
+});
+
+test("no shell, no auth access, no non-interactive grants, writes prompt every time", async t => {
+  const s = hybrid(t);
+  await s.start();
+  await s.prompt();
+  const before = requestCount();
+  for (const args of [["auth","token"],["pr","merge"],[...view,"--web"],["pr","list","--repo","-owner/repo"],
+      ["pr","view","$(id)","--repo","a/b"],["pr","list","--repo","a/-option"],["pr","list","--repo","a/b\n"]])
+    await assert.rejects(s.exec(args), /not allowed/);
+  for (const command of ["bash","/bin/sh",join(tmp,"gh"),"unknown"])
+    await assert.rejects(s.exec(list,command),/not allowed/);
+  assert.equal(s.selections.length,0);
+  await assert.rejects(s.exec(list,"gh",AbortSignal.abort()),/abort/i);
+  s.ctx.ui.select = async () => undefined;
+  await assert.rejects(s.exec(list),/declined/);
+  s.ctx.mode = "rpc";
+  await assert.rejects(s.exec(list),/交互终端/);
+  await assert.rejects(s.exec(create),/交互终端/);
+  assert.ok(!existsSync(join(tmp,"local-log")));
+  s.ctx.mode = "tui";
+  let confirms = 0;
+  s.ctx.ui.confirm = async (_title,argv) => {
+    assert.deepEqual(JSON.parse(argv).slice(1),create);
+    return ++confirms === 1;
+  };
+  await s.exec(create);
+  await assert.rejects(s.exec(create),/declined/);
+  assert.equal(confirms,2);
+  assert.equal(readFileSync(join(tmp,"local-log"),"utf8"),"pr\n");
+  assert.ok(!existsSync(grantDir));
+  assert.equal(requestCount(),before);
+});
+
+test("hot discovery adds and removes user skills and CLIs without SSH, login probes or reload", async t => {
+  const s = hybrid(t);
+  s.ctx.skills = [];
+  rmSync(join(tmp,"gh"));
+  await s.start();
+  assert.deepEqual(s.active.at(-1), ["read","write","edit","bash"]);
+  const before = requestCount();
+  const dir = join(tmp,".agents/skills/new-tool");
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,"SKILL.md"),"---\ndescription: new guide\n---\nHot guide");
+  for (const command of ["mcporter","obsidian","skillshare","dws"]) writeExe(command,fixture);
+  const prompt = (await s.prompt()).sections.skills;
+  assert.match(prompt,/new-tool/);
+  assert.doesNotMatch(prompt,/"dws"/);
+  assert.match((await s.read("new-tool")).content[0].text,/Hot guide/);
+  assert.ok(!existsSync(join(tmp,"local-log")));
+  assert.ok(s.active.at(-1).includes("local_exec"));
+  await s.exec(["call","Cooper.readContent","resourceId=42","appId=2","--output","json"],"mcporter");
+  await s.exec(["search","query=GPU 性能"],"obsidian");
+  await s.exec(["status","--json"],"skillshare");
+  await assert.rejects(s.exec(["eval","code=1"],"obsidian"),/not allowed/);
+  await assert.rejects(s.exec(["call","Cooper.delete","resourceId=42"],"mcporter"),/not allowed/);
+  await assert.rejects(s.exec(["sync"],"skillshare"),/not allowed/);
+  rmSync(dir,{recursive:true});
+  for (const command of ["mcporter","obsidian","skillshare"]) rmSync(join(tmp,command));
+  assert.doesNotMatch((await s.prompt()).sections.skills,/new-tool/);
+  await assert.rejects(s.read("new-tool"));
+  assert.deepEqual(s.active.at(-1),["read","write","edit","bash"]);
+  assert.equal(requestCount(),before);
+});
+
+test("bundled SmartWork wrapper is discovered, auth errors are sanitized and never retried", async t => {
+  const s = hybrid(t);
+  s.ctx.cwd = tmp;
+  await s.start();
+  const dir = join(tmp,"skills/smartwork-cli"), shared = join(dir,"smartwork-shared");
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  mkdirSync(join(shared,"assets"),{recursive:true});
+  writeFileSync(join(dir,"SKILL.md"),"---\nname: smartwork-cli\ndescription: bundle\n---\n");
+  writeFileSync(join(shared,"SKILL.md"),"---\nname: smartwork-shared\ndescription: shared\n---\nShared");
+  writeFileSync(join(shared,"assets/dws-unix.sh"),'echo called >> "$HOME/local-log"\necho "401 PRIVATE" >&2\nexit 1\n',{mode:0o600});
+  writeExe("gh", `echo '{"code":401,"ok":false,"message":"token expired PRIVATE"}'`);
+  const before = requestCount();
+  assert.match((await s.prompt()).sections.skills,/smartwork-shared/);
+  await assert.rejects(s.exec(view), e=>e.message.includes("gh auth login") && !e.message.includes("PRIVATE"));
+  await assert.rejects(s.exec(["doc","fetch","42","--app","knowledge"],"dws"),
+    e=>e.message.includes("重新登录") && !e.message.includes("PRIVATE"));
+  assert.equal(readFileSync(join(tmp,"local-log"),"utf8"),"called\n");
+  assert.equal(requestCount(),before);
+});
+
+test("cancelled SSH password keeps local operations, blocks remote execution and reconnects in place", async t => {
   const s = hybrid(t);
   setSshTestMode("password");
   s.ctx.ui.custom = async () => undefined;
   let provider;
   s.ctx.ui.addAutocompleteProvider = create => { provider = create({}); };
   await s.start();
+  const options = await s.prompt();
   assert.equal(s.events.input().action,"continue");
   assert.deepEqual(s.active.at(-1), ["local_skill_read","local_exec"]);
   assert.equal(s.events.tool_call({toolName:"local_exec"}), undefined);
@@ -1188,12 +1295,9 @@ test("cancelled SSH password restores history and local skills only, then reconn
   for (const toolName of ["read","write","edit","bash","other"]) assert.ok(s.events.tool_call({toolName}).block);
   assert.equal(s.events.user_bash().result.exitCode,1);
   assert.equal(await provider.getSuggestions(["@x"],0,2,{}),null);
-  const options = s.prompt();
-  assert.match((await s.exec(["search","offline"])).content[0].text,/offline/);
+  await s.exec(view);
   assert.deepEqual(options.contextFiles,[]);
   assert.match(options.sections.remote_workspace,/offline/);
-  assert.match(options.sections.skills,/docs-query/);
-  assert.doesNotMatch(options.sections.skills,/docs-gpu|generic/);
   assert.equal(requestCount(),before);
   setSshTestMode("success");
   const restored = instance([saved(a)]);
@@ -1202,7 +1306,6 @@ test("cancelled SSH password restores history and local skills only, then reconn
   assert.ok(restored.events.user_bash().operations);
   assert.deepEqual(s.changes, []);
 });
-
 test("offline picker performs no preflight and a changed host cannot enable local tools", async t => {
   const s = hybrid(t,{...a,host:"unexpected"});
   const before = requestCount();
@@ -1216,21 +1319,6 @@ test("offline picker performs no preflight and a changed host cannot enable loca
   await picker.ws("A --resume");
   assert.deepEqual(picker.changes,[path]);
   assert.equal(requestCount(),before);
-});
-
-test("manual skills and their command templates are only enabled for an explicit invocation", async t => {
-  const s = hybrid(t);
-  s.ctx.skills[0].manual = true;
-  await s.start();
-  const run = () => s.exec(["search","manual"]);
-  assert.doesNotMatch(s.prompt().sections.skills, /docs-query|mock-docs/);
-  assert.doesNotMatch(s.tools.local_exec.description, /mock-docs/);
-  await assert.rejects(run(), /not allowed/);
-  await assert.rejects(s.tools.local_skill_read.execute("test",{skill:"docs-query"}), /Unavailable/);
-  s.prompt(`<skill name="docs-query" location="${guide}">\nLocal guide\n</skill>`);
-  assert.match((await run()).content[0].text,/manual/);
-  s.prompt();
-  await assert.rejects(run(), /not allowed/);
 });
 
 test("an invalid project policy does not downgrade to offline mode", async t => {

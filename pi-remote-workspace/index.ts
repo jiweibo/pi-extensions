@@ -10,9 +10,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Input, renderFakeCursor, type AutocompleteProvider } from "@earendil-works/pi-tui";
 import {
-  checkSsh, loadConfig, loadSettings, monitorSsh, request, SshCheckError, workspace, WorkspaceConfigError,
+  checkSsh, loadConfig, monitorSsh, request, SshCheckError, workspace, WorkspaceConfigError,
   type SshHealth, type SshMonitor, type Workspace,
 } from "./transport.ts";
+import { managePermissions } from "./permissions.ts";
 import { localTools } from "./local.ts";
 
 const marker = "pi-remote-workspace";
@@ -234,13 +235,10 @@ export default function register(pi: ExtensionAPI) {
     });
 
     let w: Workspace;
-    let routing;
     let connection: Awaited<ReturnType<typeof connectWorkspace>> | undefined;
     try {
-      const settings = loadSettings(configPath());
-      w = workspace(settings.targets, saved.name, configPath());
+      w = workspace(config(), saved.name, configPath());
       if (!same(saved, w)) throw Error("Workspace host or root changed. Use /ws " + w.name + " for the new target.");
-      routing = settings.routing;
       try {
         connection = await connectWorkspace(w, ctx, passwordCache);
       } catch (error) {
@@ -265,13 +263,16 @@ export default function register(pi: ExtensionAPI) {
       return;
     }
 
-    const tools = localTools(pi, routing);
+    const tools = localTools(pi, w, ctx.cwd);
     const { agents, memory, warning, password } = connection ?? {};
     reason = "SSH offline · " + w.name + " · /ws --reconnect";
+    let health: SshHealth = "unknown";
     const update = (state: SshHealth) => {
+      health = state;
       const ready = state === "ready";
-      if (!active || online() !== ready) {
-        active = ready ? [...toolNames, ...tools.names] : tools.names;
+      const nextTools = ready ? [...toolNames, ...tools.names] : tools.names;
+      if (!active || active.join() !== nextTools.join()) {
+        active = nextTools;
         pi.setActiveTools(active);
       }
       if (ctx.mode !== "tui") return;
@@ -293,7 +294,7 @@ export default function register(pi: ExtensionAPI) {
       bash = remoteTools(pi, w, password, monitor);
     }
     update(connection ? "ready" : "unknown");
-    pi.on("before_agent_start", event => {
+    pi.on("before_agent_start", async event => {
       const prompt = event.systemPromptOptions;
       prompt.cwd = w.root;
       prompt.contextFiles = online() && agents ? [{ path: posix.join(w.root, agents.name), content: agents.content }] : [];
@@ -305,9 +306,12 @@ export default function register(pi: ExtensionAPI) {
         "Read @path references with read using project-relative paths. Each bash call starts a new shell." :
         "SSH offline. Discuss history and use permitted local skills only. No project operations. Reconnect with /ws --reconnect.";
       // Replace Pi's default 'read the local path with read' hint even when no SSH tools are active.
-      if (tools.names.length) prompt.sections.skills = tools.prompt(prompt.skills ?? [], online(),
-        event.messageType === "user" ? event.prompt : "");
+      const skills = prompt.skills ?? [];
       prompt.skills = [];
+      const previous = tools.names.join();
+      prompt.sections.skills = await tools.prompt(skills, online(),
+        event.messageType === "user" ? event.prompt : "");
+      if (previous !== tools.names.join()) update(health);
     });
     if (ctx.mode === "tui") {
       ctx.ui.addAutocompleteProvider(current => completion(w, current, password, monitor, online));
@@ -317,7 +321,7 @@ export default function register(pi: ExtensionAPI) {
 
   let switching = false;
   pi.registerCommand("ws", {
-    description: "Switch workspace or /ws --reconnect (/ws [name|local] [--resume|--new])",
+    description: "Switch workspace, /ws reconnect, /ws permissions",
     getArgumentCompletions(prefix) {
       const names = ["local"];
       try { names.push(...Object.keys(config())); } catch { /* /ws reports configuration errors. */ }
@@ -329,16 +333,20 @@ export default function register(pi: ExtensionAPI) {
               .map(option => ({ value: name + " " + option, label: name + " " + option }))
           : [];
       }
-      names.push("--resume", "--new", "--reconnect");
+      names.push("--resume", "--new", "--reconnect", "--permissions");
+      if (!names.includes("permissions")) names.push("permissions");
       if (!names.includes("reconnect")) names.push("reconnect");
       return names.filter(n => n.startsWith(prefix) && n !== prefix).map(n => ({ value: n, label: n }));
     },
     async handler(args, ctx) {
       if (ctx.mode !== "tui" || switching || !ctx.isIdle()) return ctx.ui.notify("Switch in an idle terminal.", "warning");
-      if (!ctx.sessionManager.getSessionDir()) return ctx.ui.notify("/ws requires saved Pi sessions.", "warning");
       switching = true;
       let restoreStatus = false;
       try {
+        if (args.trim() === "--permissions" ||
+            (args.trim() === "permissions" && !Object.hasOwn(loadConfig(configPath(), true), "permissions")))
+          return await managePermissions(ctx);
+        if (!ctx.sessionManager.getSessionDir()) return ctx.ui.notify("/ws requires saved Pi sessions.", "warning");
         const current = binding(ctx.sessionManager.getEntries());
         // Reload re-runs the guarded start, including config, auth and project
         // context. Pi retires the old hooks and monitor without changing sessions.

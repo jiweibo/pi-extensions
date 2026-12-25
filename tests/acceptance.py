@@ -145,7 +145,7 @@ def unit(root, env, suite, test):
     folder = root/f"pi-{suite}"
     (folder/"tests").mkdir(parents=True)
     for name in ["index.ts", f"tests/{test}.test.mjs"] + (
-            ["local.ts", "transport.ts", "worker.py", "tsconfig.json"] if suite == "remote-workspace" else []):
+            ["capabilities.ts", "permissions.ts", "local.ts", "transport.ts", "worker.py", "tsconfig.json"] if suite == "remote-workspace" else []):
         shutil.copyfile(ROOT/f"pi-{suite}"/name, folder/name)
     (folder/"package.json").write_text('{"type":"module","private":true}')
     check = ["tsc", "--noEmit"]
