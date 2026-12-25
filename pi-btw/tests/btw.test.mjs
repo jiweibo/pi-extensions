@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import register from "../index.ts";
 
@@ -332,5 +332,47 @@ test("a different session and shutdown both discard temporary questions", async 
   await s.pending;
   await s.command.handler("--last", s.ctx);
   assert.match(s.notes.at(-1), /没有/);
+  assert.equal(s.calls.length, 2);
+});
+
+test("reopening after reflow keeps the visible paragraph and the end of the answer", async () => {
+  initTheme("dark", false);
+  const paragraphs = Array.from({ length: 50 }, (_, i) => "P" + i + " " + "正文".repeat(15));
+  const s = setup(async function* () { yield done(paragraphs.join("\n\n")); });
+  await s.start("Q");
+  const screen = width => s.view.render(width).join("\n");
+  screen(90);
+  s.view.handleInput("\x1b[6~");
+  s.view.handleInput("\x1b[6~");
+  const first = screen(90).match(/P\d+/)[0];
+  assert.notEqual(first, "P0");
+  await s.close();
+  await s.start("--last");
+  assert.equal(screen(30).match(/P\d+/)[0], first);
+  screen(90);
+  s.view.handleInput("G");
+  assert.match(screen(90), /P49/);
+  await s.close();
+  await s.start("--last");
+  assert.match(screen(30), /P49/);
+  await s.close();
+  assert.equal(s.calls.length, 1);
+});
+
+test("switch then jump or toggle before the next frame uses the selected reply", async () => {
+  initTheme("dark", false);
+  let n = 0;
+  const s = setup(async function* () { yield done(n++ ? "短" : "正文\n".repeat(80) + "**END**"); });
+  await s.start("long");
+  await s.close();
+  await s.start("short");
+  s.screen();
+  s.view.handleInput("\x1b[D");
+  s.view.handleInput("G");
+  assert.match(s.screen(), /END/);
+  assert.doesNotMatch(s.screen(), /\*\*END\*\*/);
+  s.view.handleInput("m");
+  assert.match(s.screen(), /\*\*END\*\*/);
+  await s.close();
   assert.equal(s.calls.length, 2);
 });
