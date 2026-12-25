@@ -1,6 +1,6 @@
 import { test, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
+import { chmodSync, readdirSync, mkdtempSync, realpathSync, writeFileSync, readFileSync, mkdirSync, rmSync, symlinkSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -1219,13 +1219,16 @@ test("literal argv, default deny, cancellation, scripts and interpreters never r
   };
   await assert.rejects(s.exec(list),/declined/);
   await assert.rejects(s.exec(["-c","true"],"bash"),/declined/);
-  await assert.rejects(s.exec(["--version"],"python3"),/declined/);
+  // The runner's real Python may be group-writable. Isolate launcher
+  // classification from the separate file-mode guard below.
+  for (const name of ["python3.12","gawk"]) {
+    symlinkSync("/bin/echo",join(tmp,name));
+    t.after(()=>rmSync(join(tmp,name),{force:true}));
+    await assert.rejects(s.exec(["--version"],name),/declined/);
+  }
   symlinkSync("/bin/echo",join(tmp,"native-cli"));
   await assert.rejects(s.exec(["run","script.py"],"native-cli"),/declined/);
   await assert.rejects(s.exec(["--eval","example"],"native-cli"),/declined/);
-  symlinkSync("/bin/echo",join(tmp,"gawk"));
-  t.after(()=>rmSync(join(tmp,"gawk"),{force:true}));
-  await assert.rejects(s.exec(["--version"],"gawk"),/declined/);
   assert.ok(!existsSync(join(tmp,"local-log")));
   const args = ["a b","$(touch SHOULD_NOT_EXIST)","; echo nope","*"];
   let calls = 0;
@@ -1289,6 +1292,10 @@ test("project programs and executable replacement during approval fail closed", 
   writeExe("checkout/tool",fixture);
   symlinkSync(join(s.ctx.cwd,"tool"),join(tmp,"redirect-cli"));
   await assert.rejects(s.exec(list,"redirect-cli"),/Unsafe/);
+  chmodSync(join(tmp,"fixture-cli"),0o770);
+  await assert.rejects(s.exec(list),/Unsafe/);
+  assert.equal(s.selections.length,0);
+  chmodSync(join(tmp,"fixture-cli"),0o700);
   s.ctx.ui.select = async () => {
     writeExe("fixture-cli",fixture+"# changed\n");
     return "允许本次";
