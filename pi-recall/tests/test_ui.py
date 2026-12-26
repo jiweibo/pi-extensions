@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import time
+import sys
 import uuid
 
 import pexpect
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parent / "tests"))
+from terminal import wait_for_redraw
 
 
 def fixture(home):
@@ -39,7 +41,7 @@ def fixture(home):
     return session
 
 
-def run(home, mode, pi):
+def run(home, mode, pi, *, checkpoint=print):
     session = fixture(home)
     agent = home / "agent"
     agent.mkdir()
@@ -54,16 +56,16 @@ def run(home, mode, pi):
     def check(text):
         p.expect_exact(text)
         print("OK", text, flush=True)
-        time.sleep(0.2)
+        wait_for_redraw(p, .2)
 
     def enter(command):
         p.send(command)
-        time.sleep(0.25)
+        wait_for_redraw(p, .25)
         p.send("\r")
 
     def close_overlay(key="q"):
         p.send(key)
-        time.sleep(0.4)
+        wait_for_redraw(p, .4)
 
     try:
         check("整理实验")
@@ -86,6 +88,7 @@ def run(home, mode, pi):
         p.send("\x1b[C")
         check("混合并发")
         close_overlay()
+        checkpoint("navigation")
         enter("/recall 数值跳变")
         check("1/1")
         check("Enter")
@@ -113,6 +116,7 @@ def run(home, mode, pi):
         p.send("\x1b")
         check("回看")
         close_overlay("\x1b")
+        checkpoint("questions")
         enter("/recall LOG123")
         check("没有匹配")
         enter("/recall --tools LOG123")
@@ -121,6 +125,8 @@ def run(home, mode, pi):
         close_overlay()
         enter("/quit")
         p.expect(pexpect.EOF)
+        p.close()
+        assert p.exitstatus == 0
         print("PASS", mode)
     finally:
         p.close(force=True)

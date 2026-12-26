@@ -21,16 +21,21 @@ STAGES = {
     "remote-workspace": ["workspace", "sessions", "host-key", "idle-recovery", "reload",
                          "esc-manual", "esc-model", "hybrid", "exit"],
     "obsidian": ["local-log", "remote-log", "summary-privacy-exit"],
+    "recall": ["navigation", "questions", "tools-exit"],
 }
-MODES = ("pty", "fullscreen", "tmux")
-SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"))
+TERMINALS = {
+    "pty": tuple(STAGES),
+    "fullscreen": tuple(STAGES),
+    "tmux": ("remote-workspace", "obsidian"),
+}
+SUITES = (("remote-workspace", "workspace"), ("obsidian", "obsidian"), ("recall", "view"))
 PROFILES = ("quick", "full")
 
 
 def expected_cases(profile):
     cases = [kind + "/" + suite for suite, _ in SUITES for kind in ("types", "unit")]
     if profile == "full":
-        cases += [mode + "/" + suite for mode in MODES for suite in STAGES]
+        cases += [mode + "/" + suite for mode, suites in TERMINALS.items() for suite in suites]
     return cases
 
 
@@ -151,13 +156,15 @@ def unit(root, env, suite, test):
     check = ["tsc", "--noEmit"]
     if suite != "remote-workspace":
         check += ["--module", "NodeNext", "--target", "ES2023", "--strict", "--skipLibCheck", "index.ts"]
+    # Node can report an empty file as one passing test. Keep the Recall baseline from PR #15.
+    minimum = 11 if suite == "recall" else 1
     for kind, cmd in [("types", check), ("unit", ["node", "--test", "--test-reporter=tap", f"tests/{test}.test.mjs"])]:
         label = kind + "/" + suite
         try:
             proc = subprocess.run(cmd, env=env, cwd=folder, capture_output=True, text=True, timeout=120)
             counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|skipped|todo) (\d+)$", proc.stdout, re.M)}
             ok = proc.returncode == 0 and (kind == "types" or
-                 (counts.get("pass", 0) > 0 and counts["pass"] == counts.get("tests")))
+                 (counts.get("pass", 0) >= minimum and counts["pass"] == counts.get("tests")))
             if not ok:
                 failures = re.findall(r"^not ok .*?(?=^  \.\.\.|\Z)", proc.stdout, re.M | re.S)
                 print(label, ("".join(failures) or proc.stdout + proc.stderr)[-2500:], file=sys.stderr)
@@ -190,35 +197,41 @@ def execute(root, bootstrap, info, profile="full"):
         yield from unit(root, env, suite, name)
     if profile == "quick":
         return
-    probe = subprocess.run([python, "-I", "-c", "import pexpect, asyncssh; print(pexpect.__version__, asyncssh.__version__)"],
-                           env=env, cwd=root, capture_output=True, text=True)
-    blocker = "missing or unusable pexpect/asyncssh" if probe.returncode else ""
-    if not blocker:
-        info["pexpect"], info["asyncssh"] = probe.stdout.split()
-    if not shutil.which("ssh", path=env["PATH"]):
-        blocker = "missing OpenSSH client"
-    yield from interactive(root, env, python, blocker, tmux_blocker(env))
+
+    def probe(module):
+        proc = subprocess.run([python, "-I", "-c", f"import {module}; print({module}.__version__)"],
+                              env=env, cwd=root, capture_output=True, text=True)
+        if proc.returncode:
+            return f"missing or unusable {module}"
+        info[module] = proc.stdout.strip()
+        return ""
+
+    pty = probe("pexpect")
+    ssh = probe("asyncssh") if shutil.which("ssh", path=env["PATH"]) else "missing OpenSSH client"
+    yield from interactive(root, env, python, pty, ssh, tmux_blocker(env))
 
 
-def interactive(root, env, python, blocker, mux):
+def interactive(root, env, python, pty, ssh, mux):
     # Start the long SSH suites together so tmux does not wait behind short cases.
     # Each scenario has its own HOME, loopback ports and tmux socket.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = {
-            (mode, suite): pool.submit(run_case, root, env, python, suite, mode,
-                                      blocker or (mux if mode == "tmux" else ""))
-            for suite in STAGES for mode in MODES
-        }
+        jobs = {}
+        for suite in STAGES:
+            blocker = pty or (ssh if suite != "recall" else "")
+            for mode, suites in TERMINALS.items():
+                if suite in suites:
+                    reason = blocker or (mux if mode == "tmux" else "")
+                    jobs[mode, suite] = pool.submit(run_case, root, env, python, suite, mode, reason)
         # Preserve the original terminal-major report order.
-        for mode in MODES:
-            for suite in STAGES:
+        for mode, suites in TERMINALS.items():
+            for suite in suites:
                 yield jobs[mode, suite].result()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES, default="full",
-                        help="quick: type/unit checks only; full: also six terminal cases (default)")
+                        help="quick: type/unit checks only; full: also terminal cases (default)")
     parser.add_argument("--setup", action="store_true", help="download dependencies to a disposable directory")
     parser.add_argument("--report", type=Path, help="new JSON file (never overwrite)")
     args = parser.parse_args()

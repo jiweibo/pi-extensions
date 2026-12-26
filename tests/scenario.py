@@ -1,6 +1,7 @@
 """Internal entry point. Each case has a separate process and temporary root."""
 import argparse
 import http.server
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -15,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 
 def run(suite, terminal, folder):
     sys.path.insert(0, str(HERE.parent / f"pi-{suite}" / "tests"))
-    if suite == "obsidian":
+    if suite in ("obsidian", "recall"):
         import test_ui as case
     else:
         import loopback as case
@@ -24,6 +25,13 @@ def run(suite, terminal, folder):
 
     def checkpoint(name):
         print("CHECK", name, flush=True)
+
+    if suite == "recall":
+        # A synthetic session is sufficient. No SSH or HTTP fixture.
+        if terminal not in ("pty", "fullscreen"):
+            raise ValueError(f"unsupported Recall terminal: {terminal}")
+        pi = Path(os.environ["PI_TEST_BIN"]) / "pi"
+        return case.run(folder, mode, str(pi), checkpoint=checkpoint)
 
     with subprocess.Popen([sys.executable, "-I", str(HERE/"loopback_ssh.py"), str(folder)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ssh:
