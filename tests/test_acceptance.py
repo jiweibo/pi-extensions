@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
@@ -43,14 +44,58 @@ class Harness(unittest.TestCase):
             submit = executor.return_value.__enter__.return_value.submit
             submit.side_effect = lambda fn, root, env, python, suite, mode, blocker: Mock(
                 result=Mock(return_value=(mode + "/" + suite, blocker)))
-            rows = list(suite.interactive(None, {}, "python", "", "no tmux"))
+            rows = list(suite.interactive(None, {}, "python", "", "", "no tmux"))
             executor.assert_called_once_with(max_workers=3)
             self.assertEqual([item.args[4:6] for item in submit.call_args_list],
                              [(name, mode) for name in ("remote-workspace", "obsidian")
-                              for mode in ("pty", "fullscreen", "tmux")])
+                              for mode in ("pty", "fullscreen", "tmux")] +
+                             [("recall", "pty"), ("recall", "fullscreen")])
             expected = suite.expected_cases("full")[len(suite.expected_cases("quick")):]
             self.assertEqual(rows, [(case, "no tmux" if case.startswith("tmux/") else "")
                                     for case in expected])
+
+    def test_recall_needs_pexpect_but_not_ssh(self):
+        with patch("acceptance.run_case", side_effect=lambda *args: args[-1]):
+            for pty in ("", "no pexpect"):
+                rows = list(suite.interactive(None, {}, "python", pty, "no ssh", ""))
+                self.assertEqual(rows, [pty or "no ssh", pty or "no ssh", pty] * 2 +
+                                 [pty or "no ssh"] * 2)
+
+    def test_recall_scenario_uses_pinned_pi_without_servers(self):
+        ui = Mock()
+        with patch.dict("sys.modules", {"test_ui": ui, "pexpect": Mock(), "terminal": Mock()}), \
+             patch("sys.path", sys.path.copy()), \
+             patch.dict(os.environ, {"PI_TEST_BIN": "/isolated/bin"}):
+            run = runpy.run_path(str(suite.ROOT/"tests/scenario.py"))["run"]
+            with patch("subprocess.Popen") as ssh, patch("http.server.ThreadingHTTPServer") as http:
+                for terminal, mode in (("pty", "regular"), ("fullscreen", "fullscreen")):
+                    run("recall", terminal, Path("/isolated/home"))
+                    self.assertEqual(ui.run.call_args.args, (Path("/isolated/home"), mode, "/isolated/bin/pi"))
+                with self.assertRaises(ValueError):
+                    run("recall", "tmux", Path("/isolated/home"))
+                ssh.assert_not_called()
+                http.assert_not_called()
+
+    def test_recall_must_finish_all_stages_and_exit_cleanly(self):
+        checks = b"CHECK navigation\nCHECK questions\n"
+        for code, output in [(0, checks), (1, checks + b"SCENARIO_DONE\n"),
+                             (0, b"SCENARIO_DONE\n")]:
+            with tempfile.TemporaryDirectory() as d, patch("acceptance.subprocess.run") as run, \
+                 patch("sys.stderr"):
+                run.return_value = subprocess.CompletedProcess([], code, output, b"")
+                row = suite.run_case(Path(d), {}, "python", "recall", "pty", "")
+                self.assertEqual(row["status"], "FAIL")
+
+    def test_recall_requires_all_view_tests_and_allows_growth(self):
+        for total, passed, status in [(1, 1, "FAIL"), (10, 10, "FAIL"), (12, 11, "FAIL"),
+                                      (11, 11, "PASS"), (12, 12, "PASS")]:
+            with self.subTest(total=total, passed=passed), tempfile.TemporaryDirectory() as d, \
+                 patch("acceptance.subprocess.run") as run, patch("sys.stderr"):
+                tap = f"# tests {total}\n# pass {passed}\n# skipped {total - passed}\n"
+                run.return_value = subprocess.CompletedProcess([], 0, tap, "")
+                types, unit = suite.unit(Path(d), {}, "recall", "view")
+                self.assertEqual(types["status"], "PASS")
+                self.assertEqual(unit["status"], status)
 
     def test_environment_is_allowlisted(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {
@@ -80,13 +125,15 @@ class Profiles(unittest.TestCase):
 
     def test_expected_cases(self):
         self.assertEqual(suite.expected_cases("quick"), [
-            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian"])
+            "types/remote-workspace", "unit/remote-workspace", "types/obsidian", "unit/obsidian",
+            "types/recall", "unit/recall"])
         self.assertEqual(suite.expected_cases("full"), suite.expected_cases("quick") + [
-            "pty/remote-workspace", "pty/obsidian", "fullscreen/remote-workspace",
-            "fullscreen/obsidian", "tmux/remote-workspace", "tmux/obsidian"])
+            "pty/remote-workspace", "pty/obsidian", "pty/recall",
+            "fullscreen/remote-workspace", "fullscreen/obsidian", "fullscreen/recall",
+            "tmux/remote-workspace", "tmux/obsidian"])
 
     def test_profile_success(self):
-        for profile, count in (("quick", 4), ("full", 10)):
+        for profile, count in (("quick", 6), ("full", 14)):
             self.assertEqual(suite.summarize(self.rows(profile), profile),
                              ("PASS", {"PASS": count, "FAIL": 0, "SKIP": 0}))
 

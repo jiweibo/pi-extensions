@@ -36,11 +36,13 @@ Linux 和 macOS 三个 Job，无需 checkout、安装依赖或读取令牌。
 
 | Job | 内容 | 成功条件 |
 | --- | --- | --- |
-| Linux quick（Ubuntu 24.04） | 两组类型检查、两组单元测试、验收器和门禁自测 | JSON 4 PASS、0 FAIL、0 SKIP，全部自测通过 |
-| macOS ARM64 full（macos-26） | 两组类型检查、两组单测，以及普通 PTY/全屏 PTY/真实 tmux 各两套交互测试 | JSON 10 PASS、0 FAIL、0 SKIP |
+| Linux quick（Ubuntu 24.04） | Remote Workspace、Obsidian、Recall 各一组类型检查和单测，另跑验收器和门禁自测 | JSON 6 PASS、0 FAIL、0 SKIP，全部自测通过 |
+| macOS ARM64 full（macos-26） | 同样六组类型检查和单测，另跑普通 PTY、全屏 PTY 各三组及真实 tmux 两组 | JSON 14 PASS、0 FAIL、0 SKIP |
 
 快速模式不创建 Python venv、不安装 pexpect/AsyncSSH、不检查 tmux 或执行交互场景；
-有意未选中的六组场景不是 SKIP。完整模式保持原有默认语义。JSON 新增
+八组交互场景不计入 quick 的 SKIP。两个模式都复用同一次运行的锁定依赖，Recall 的
+`types/recall` 检查 `index.ts`，`unit/recall` 运行 [view.test.mjs](../pi-recall/tests/view.test.mjs)。
+Recall 至少要执行 PR #15 已有的 11 项单测且全部通过，避免 Node 把空文件算作一项通过。JSON 包含
 `environment.profile` 和 `environment.expected_cases`；缺失/重复/意外的检查组均判 FAIL。
 任一 FAIL 或 SKIP 均返回非零，CI 不使用 continue-on-error，不会把环境不足当作成功。
 完整验收要求两端都成功。即使 Linux 失败，已启动的 macOS 也会继续执行并独立报告结果，可能增加失败运行的用量。
@@ -94,8 +96,10 @@ python3 -I tests/acceptance.py --profile full --setup --report pi-full.json
 
 ## 交互测试调度
 
-full 完成类型检查和单测后，先提交耗时较长的三种 Remote Workspace 场景，再提交 Obsidian 场景。
-最多同时运行三个场景，每个场景使用独立的临时目录和回环端口，报告仍按终端类型排列。
+full 完成类型检查和单测后，先提交耗时较长的三种 Remote Workspace 场景，再提交 Obsidian 和 Recall。
+最多同时运行三个场景，每个场景使用独立的临时目录，报告按终端类型排列。
+Recall 复用 [test_ui.py](../pi-recall/tests/test_ui.py)，仅依赖 Pi 和 pexpect。即使缺少 SSH、AsyncSSH 或 tmux，
+两个 Recall 交互场景仍可运行，受影响的其他场景按原规则记为 SKIP。
 输入和匹配后的重绘等待在连续 80 毫秒无新输出时提前结束，持续输出时保留原等待上限。
 测试仍按具体提示、文件和进程状态判定结果。SSH 恢复超时、Esc 清理时限和取消后检查写入的观察窗口不变。
 
@@ -111,7 +115,8 @@ full 完成类型检查和单测后，先提交耗时较长的三种 Remote Work
 
 | 场景 | 关键证据 |
 | --- | --- |
-| pty / fullscreen / tmux | 普通深色 PTY、全屏浅色 PTY、独立 tmux 全屏窗格。三组均运行下述两套交互测试。tmux 使用私有 socket 和空配置，检查窗格可见文本以及 Pi 原始样式 |
+| pty/recall、fullscreen/recall | 对应 regular、fullscreen。检查排版切换、翻页和缩放（navigation），提问筛选、回答配对、无完整回答和逐级返回（questions），工具日志过滤及正常退出（tools-exit） |
+| Remote Workspace 和 Obsidian | 普通深色 PTY、全屏浅色 PTY、独立 tmux 全屏窗格。tmux 使用私有 socket 和空配置，检查窗格可见文本以及 Pi 原始样式 |
 | workspace / sessions | 本地 → A → B → A → 本地。检查规则、记忆、补全、工具落盘、模型历史与工作目录。重启 `pi -c`，执行 `/ws --new`、`/ws a --new` 和 `/ws a --resume`，选择 A 后再次确认远端目录 |
 | host-key / idle-recovery | 移走临时 known_hosts 后命令不得落到本地。将 B 改到无监听的回环端口，等待底栏显示网络异常。还原端口，等待底栏自动恢复后才输入命令确认仍在 B。两轮探测约需 30 秒 |
 | reload / esc-manual / esc-model / exit | 绑定改变时拒绝执行，修复并重载。两种 Bash 入口各按一次 Esc，5 秒内验证 TERM 标记和进程组内两个 PID 的状态。忽略 TERM 的子进程也必须停止，再发命令仍可用 |
@@ -120,6 +125,7 @@ full 完成类型检查和单测后，先提交耗时较长的三种 Remote Work
 
 ## 隔离边界
 
-- 使用仓库的安装脚本和真实 Pi。每个交互场景都有独立 HOME、合成会话、临时工作区和本地模型服务。子进程只接收指定的环境变量，不继承 SSH agent、API Key、个人 Pi 路径或已有 tmux 连接。
+- 每个交互场景都有独立 HOME、合成会话和临时工作区。子进程只接收指定的环境变量，不继承 SSH agent、API Key、个人 Pi 路径或已有 tmux 连接。
+- Recall 使用锁定版本的 Pi、临时 agent 目录和显式指定的合成 JSONL。以离线模式仅加载 Recall，不启动 SSH 或 HTTP 服务，不调用模型。Remote Workspace 和 Obsidian 使用本机回环模拟服务。
 - OpenSSH 通过 `-F` 使用临时配置，仅连接 127.0.0.1 上的 AsyncSSH 服务。密钥每次生成，服务端不加载登录配置。测试执行真实 worker 和 Bash，断线通过切换到保留端口触发。原有 Linux sshd 入口保留。
 - 模拟 Obsidian CLI 由 `OBSIDIAN_CLI` 显式指定，防止走到真实应用。测试覆盖扩展行为，无法验证桌面应用注册、真实笔记库或个人 SSH 跳板机。普通终端使用伪终端，未操控 Terminal.app 或 iTerm2 窗口。
